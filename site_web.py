@@ -185,20 +185,30 @@ STYLE = """
     --red: #ef5a56;
     --green: #3fd68c;
     --shadow: 0 10px 30px -12px rgba(0,0,0,0.55);
+    --font-title: "Cinzel", "Segoe UI", serif;
+    --font-body: "Inter", "Segoe UI", -apple-system, Roboto, sans-serif;
   }
   * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
   body {
-    margin:0; font-family:"Segoe UI",-apple-system,Roboto,Inter,sans-serif;
+    margin:0; font-family:var(--font-body);
     background:
-      radial-gradient(1200px 600px at 15% -10%, rgba(232,189,85,0.08), transparent 60%),
-      radial-gradient(900px 500px at 100% 0%, rgba(79,140,214,0.06), transparent 55%),
+      radial-gradient(1200px 600px at 15% -10%, rgba(232,189,85,0.10), transparent 60%),
+      radial-gradient(900px 500px at 100% 0%, rgba(79,140,214,0.07), transparent 55%),
+      radial-gradient(800px 500px at 50% 100%, rgba(232,189,85,0.05), transparent 60%),
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cg fill='none' stroke='%23e8bd55' stroke-width='1' opacity='0.05'%3E%3Ccircle cx='90' cy='90' r='60'/%3E%3Cpath d='M90 25 L101 79 L155 90 L101 101 L90 155 L79 101 L25 90 L79 79 Z'/%3E%3C/g%3E%3C/svg%3E"),
       var(--bg);
+    background-attachment: fixed, fixed, fixed, fixed, fixed;
+    background-size: auto, auto, auto, 180px 180px, auto;
     color:var(--text); min-height:100vh; line-height:1.5;
+    animation: fade-in .35s ease;
   }
+  @keyframes fade-in { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
   nav {
     display:flex; align-items:center; gap:22px; padding:16px 28px;
-    background:rgba(20,21,28,0.85); backdrop-filter: blur(10px);
+    background:rgba(20,21,28,0.75); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
     border-bottom:1px solid var(--border); position:sticky; top:0; z-index:10;
+    box-shadow: 0 4px 24px -10px rgba(0,0,0,0.6);
   }
   nav a {
     color:var(--muted); text-decoration:none; font-size:14px; font-weight:500;
@@ -206,19 +216,25 @@ STYLE = """
   }
   nav a:hover { color:#fff; background:var(--panel-2); }
   nav .brand {
-    font-weight:800; font-size:16px; letter-spacing:.6px; margin-right:auto;
+    font-family:var(--font-title); font-weight:700; font-size:18px; letter-spacing:1px; margin-right:auto;
     background:linear-gradient(135deg, var(--gold-2), var(--gold));
     -webkit-background-clip:text; background-clip:text; color:transparent;
+    text-shadow: 0 0 24px rgba(232,189,85,0.25);
   }
   main { max-width:1000px; margin:36px auto; padding:0 22px 70px; }
-  h1 { font-size:26px; margin:0 0 6px; font-weight:800; letter-spacing:-.3px; }
-  h2 { font-size:17px; color:#d7d8e6; margin-top:34px; margin-bottom:10px; font-weight:700; }
+  h1 { font-family:var(--font-title); font-size:28px; margin:0 0 6px; font-weight:700; letter-spacing:.3px; }
+  h2 { font-family:var(--font-title); font-size:18px; color:#d7d8e6; margin-top:34px; margin-bottom:10px; font-weight:700; letter-spacing:.2px; }
   .card {
+    position:relative; overflow:hidden;
     background:linear-gradient(180deg, var(--panel), var(--panel) 60%, var(--panel-2));
     border:1px solid var(--border); border-radius:16px; padding:22px 24px; margin:16px 0;
-    box-shadow: var(--shadow); transition: border-color .2s ease, transform .15s ease;
+    box-shadow: var(--shadow); transition: border-color .2s ease, transform .15s ease, box-shadow .2s ease;
   }
-  .card:hover { border-color:#3a3c4c; }
+  .card::before {
+    content:""; position:absolute; inset:0 0 auto 0; height:1px;
+    background:linear-gradient(90deg, transparent, rgba(232,189,85,0.5), transparent);
+  }
+  .card:hover { border-color:#3a3c4c; box-shadow: 0 14px 34px -12px rgba(0,0,0,0.65); }
   table { width:100%; border-collapse:collapse; margin-top:10px; }
   th, td { text-align:left; padding:12px 14px; border-bottom:1px solid var(--border); font-size:14px; vertical-align:middle; }
   th { color:var(--muted); font-weight:700; font-size:12px; text-transform:uppercase; letter-spacing:.5px; }
@@ -281,8 +297,10 @@ STYLE = """
   .stat-card {
     background:linear-gradient(180deg, var(--panel), var(--panel-2));
     border:1px solid var(--border); border-radius:14px; padding:18px 20px; box-shadow:var(--shadow);
+    transition: transform .15s ease, border-color .15s ease;
   }
-  .stat-card .valeur { font-size:28px; font-weight:800; color:var(--gold-2); line-height:1.2; }
+  .stat-card:hover { transform:translateY(-2px); border-color:rgba(232,189,85,0.4); }
+  .stat-card .valeur { font-family:var(--font-title); font-size:28px; font-weight:800; color:var(--gold-2); line-height:1.2; text-shadow:0 0 18px rgba(232,189,85,0.2); }
   .stat-card .label { font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.5px; margin-top:4px; }
 
   .log-entry {
@@ -328,6 +346,10 @@ def page_html(titre, corps, connecte=None, role=None):
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{titre} — Valerius</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E⚖️%3C/text%3E%3C/svg%3E">
 {STYLE}
 </head>
 <body>
