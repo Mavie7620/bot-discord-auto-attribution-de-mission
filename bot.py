@@ -1952,7 +1952,62 @@ async def ajouterhistorique(interaction: discord.Interaction, joueur: discord.Me
 
     await interaction.response.send_message(f"✅ Ajouté avec succès dans l'historique de {joueur.mention} !\nStatut : **{statut}** | Catégorie : **{categorie.upper()}** — *{texte}*", ephemeral=True)
 
-@bot.tree.command(name="mission_expiration", description="Avertit et planifie la suppression du ticket d'ordre s'il reste inactif pendant 1 heure.")
+@bot.tree.command(name="retirerhistorique", description="Retire une entrée de l'historique d'un joueur et ajuste ses compteurs.")
+@app_commands.describe(joueur="Le citoyen ciblé", position="Position dans l'historique (1 = la plus récente)")
+async def retirerhistorique(interaction: discord.Interaction, joueur: discord.Member, position: int = 1):
+    if not verifier_permissions_staff(interaction.user):
+        await interaction.response.send_message("❌ Permission refusée.", ephemeral=True)
+        return
+
+    g_id = interaction.guild.id
+    profils = charger_profils(g_id)
+    initialiser_profil(joueur.id, profils)
+    hist = profils[str(joueur.id)]["historique"]
+    index = position - 1
+
+    if index < 0 or index >= len(hist):
+        await interaction.response.send_message(f"❌ Position invalide. Cet historique contient {len(hist)} entrée(s).", ephemeral=True)
+        return
+
+    entree = hist.pop(index)
+    if entree.get("statut") == "Succès":
+        profils[str(joueur.id)]["total_reussies"] = max(0, profils[str(joueur.id)]["total_reussies"] - 1)
+    else:
+        profils[str(joueur.id)]["total_echouees"] = max(0, profils[str(joueur.id)]["total_echouees"] - 1)
+    sauvegarder_profils(g_id, profils)
+
+    await interaction.response.send_message(f"🗑️ Entrée retirée de l'historique de {joueur.mention} : *\"{entree.get('texte', '?')}\"* ({entree.get('statut', '?')}).", ephemeral=True)
+    await envoyer_log_proprietaire(bot, f"LOG ABSOLU - HISTORIQUE : {interaction.user.name} a retiré une entrée de l'historique de {joueur.name} sur {interaction.guild.name}")
+
+@bot.tree.command(name="temps_mission", description="Ajoute ou retire du temps sur la mission active d'un joueur.")
+@app_commands.describe(joueur="Le joueur concerné", duree="Durée à ajouter/retirer (ex: 2h, 1 jour, 30min)", retirer="Retirer ce temps au lieu de l'ajouter")
+async def temps_mission(interaction: discord.Interaction, joueur: discord.Member, duree: str, retirer: bool = False):
+    if not verifier_permissions_staff(interaction.user):
+        await interaction.response.send_message("❌ Permission refusée.", ephemeral=True)
+        return
+
+    g_id = interaction.guild.id
+    if g_id not in missions_actives or joueur.id not in missions_actives[g_id]:
+        await interaction.response.send_message(f"❌ {joueur.mention} n'a aucune mission active sur ce serveur.", ephemeral=True)
+        return
+
+    delta = extraire_duree(duree)
+    m_info = missions_actives[g_id][joueur.id]
+    if retirer:
+        m_info["date_fin"] -= delta
+        m_info["duree_totale"] -= delta
+    else:
+        m_info["date_fin"] += delta
+        m_info["duree_totale"] += delta
+
+    timestamp_discord = int(m_info["date_fin"].timestamp())
+    verbe = "retiré" if retirer else "ajouté"
+    await interaction.response.send_message(
+        f"⏱️ **{duree}** {verbe} sur la mission de {joueur.mention}.\nNouvelle échéance : <t:{timestamp_discord}:R> (<t:{timestamp_discord}:f>)."
+    )
+    await envoyer_log_proprietaire(bot, f"LOG ABSOLU - TEMPS MISSION : {interaction.user.name} a {verbe} {duree} sur la mission de {joueur.name} sur {interaction.guild.name}")
+
+
 @app_commands.describe(joueur="Le citoyen propriétaire du ticket d'ordre")
 async def mission_expiration(interaction: discord.Interaction, joueur: discord.Member):
     if not verifier_permissions_staff(interaction.user):
@@ -2163,6 +2218,7 @@ site_web.configurer_site(app, bot, {
     "guildes_deverrouillees": guildes_deverrouillees,
     "charger_maintenance": charger_maintenance,
     "definir_maintenance": definir_maintenance,
+    "extraire_duree": extraire_duree,
 })
 
 keep_alive()

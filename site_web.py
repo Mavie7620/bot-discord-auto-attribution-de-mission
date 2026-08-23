@@ -670,29 +670,49 @@ def configurer_site(app, bot, deps):
             abort(403)
         missions_actives = deps["missions_actives"]
         message = None
+        erreur = None
         if request.method == "POST":
             joueur_id = int(request.form.get("joueur_id"))
-            statut = request.form.get("statut")
+            action = request.form.get("action", "statut")
             if guild_id in missions_actives and joueur_id in missions_actives[guild_id]:
-                m_info = missions_actives[guild_id][joueur_id]
-                profils = deps["charger_profils"](guild_id)
-                deps["initialiser_profil"](joueur_id, profils)
-                if statut == "succes":
-                    profils[str(joueur_id)]["total_reussies"] += 1
-                    deps["ajouter_historique"](joueur_id, profils, m_info["texte"], "Succès", m_info["cat"])
-                    message = "Mission marquée comme réussie."
+                if action == "temps":
+                    duree_texte = request.form.get("duree", "").strip()
+                    retirer = request.form.get("sens") == "retirer"
+                    if not duree_texte:
+                        erreur = "Indique une durée (ex : 2h, 1 jour)."
+                    else:
+                        delta = deps["extraire_duree"](duree_texte)
+                        m_info = missions_actives[guild_id][joueur_id]
+                        if retirer:
+                            m_info["date_fin"] -= delta
+                            m_info["duree_totale"] -= delta
+                        else:
+                            m_info["date_fin"] += delta
+                            m_info["duree_totale"] += delta
+                        deps["sauvegarder_log_disque"](f"⏱️ Temps {'retiré' if retirer else 'ajouté'} ({duree_texte}) sur la mission du joueur {joueur_id} depuis le site par {connecte()}.")
+                        message = f"{'Retiré' if retirer else 'Ajouté'} {duree_texte} avec succès."
                 else:
-                    profils[str(joueur_id)]["total_echouees"] += 1
-                    deps["ajouter_historique"](joueur_id, profils, m_info["texte"], "Échec", m_info["cat"])
-                    message = "Mission marquée comme échouée."
-                deps["sauvegarder_profils"](guild_id, profils)
-                del missions_actives[guild_id][joueur_id]
+                    statut = request.form.get("statut")
+                    m_info = missions_actives[guild_id][joueur_id]
+                    profils = deps["charger_profils"](guild_id)
+                    deps["initialiser_profil"](joueur_id, profils)
+                    if statut == "succes":
+                        profils[str(joueur_id)]["total_reussies"] += 1
+                        deps["ajouter_historique"](joueur_id, profils, m_info["texte"], "Succès", m_info["cat"])
+                        message = "Mission marquée comme réussie."
+                    else:
+                        profils[str(joueur_id)]["total_echouees"] += 1
+                        deps["ajouter_historique"](joueur_id, profils, m_info["texte"], "Échec", m_info["cat"])
+                        message = "Mission marquée comme échouée."
+                    deps["sauvegarder_profils"](guild_id, profils)
+                    del missions_actives[guild_id][joueur_id]
 
         actives = list(missions_actives.get(guild_id, {}).items())
         corps = render_template_string("""
         <h1>Missions en cours</h1>
         <p class="muted">Serveur {{ guild_id }} — {{ actives|length }} mission(s) active(s)</p>
         {% if message %}<div class="flash ok">{{ message }}</div>{% endif %}
+        {% if erreur %}<div class="flash erreur">{{ erreur }}</div>{% endif %}
         <p class="muted">⚠️ Ces actions mettent à jour les fichiers du bot mais n'envoient PAS de message dans Discord. Pour un suivi avec notifications, utilise les boutons du ticket ou les commandes slash.</p>
         {% if not actives %}<div class="card">Aucune mission en cours sur ce serveur.</div>{% endif %}
         {% for joueur_id, m in actives %}
@@ -706,19 +726,31 @@ def configurer_site(app, bot, deps):
             <div class="row">
               <form method="post" class="inline">
                 <input type="hidden" name="joueur_id" value="{{ joueur_id }}">
+                <input type="hidden" name="action" value="statut">
                 <input type="hidden" name="statut" value="succes">
                 <button type="submit">✅ Marquer réussie</button>
               </form>
               <form method="post" class="inline">
                 <input type="hidden" name="joueur_id" value="{{ joueur_id }}">
+                <input type="hidden" name="action" value="statut">
                 <input type="hidden" name="statut" value="echec">
                 <button class="danger" type="submit">❌ Marquer échouée</button>
               </form>
             </div>
           </div>
+          <form method="post" class="row" style="margin-top:14px;border-top:1px solid var(--border);padding-top:14px;">
+            <input type="hidden" name="joueur_id" value="{{ joueur_id }}">
+            <input type="hidden" name="action" value="temps">
+            <input name="duree" placeholder="ex : 2h, 1 jour, 30min" style="width:160px" required>
+            <select name="sens">
+              <option value="ajouter">➕ Ajouter</option>
+              <option value="retirer">➖ Retirer</option>
+            </select>
+            <button class="secondary" type="submit">Appliquer le temps</button>
+          </form>
         </div>
         {% endfor %}
-        """, actives=actives, message=message, guild_id=guild_id)
+        """, actives=actives, message=message, erreur=erreur, guild_id=guild_id)
         return page_html("Missions en cours", corps, connecte(), compte.get("role"))
 
     # ---------- Profils (instructeur et plus, scope serveur) ----------
@@ -750,31 +782,125 @@ def configurer_site(app, bot, deps):
         """, profils=profils, guild_id=guild_id)
         return page_html("Profils", corps, connecte(), compte.get("role"))
 
-    @app.route("/admin/profils/<int:guild_id>/<joueur_id>")
+    @app.route("/admin/profils/<int:guild_id>/<joueur_id>", methods=["GET", "POST"])
     @role_required("instructeur")
     def admin_profil_detail(guild_id, joueur_id):
         compte = compte_connecte()
         if not guild_autorise(compte, guild_id):
             abort(403)
+        peut_modifier = niveau_role(compte.get("role")) >= niveau_role("admin")
+        message = None
+        erreur = None
+
+        if request.method == "POST":
+            if not peut_modifier:
+                abort(403)
+            profils = deps["charger_profils"](guild_id)
+            profil_courant = profils.get(str(joueur_id))
+            if not profil_courant:
+                abort(404)
+            action = request.form.get("action")
+
+            if action == "ajouter":
+                statut = request.form.get("statut", "Succès")
+                categorie = request.form.get("categorie", "commune")
+                texte = request.form.get("texte", "").strip()
+                if not texte:
+                    erreur = "Décris la mission à ajouter."
+                else:
+                    if statut == "Succès":
+                        profil_courant["total_reussies"] += 1
+                    else:
+                        profil_courant["total_echouees"] += 1
+                    deps["ajouter_historique"](int(joueur_id), profils, texte, statut, categorie)
+                    deps["sauvegarder_profils"](guild_id, profils)
+                    deps["sauvegarder_log_disque"](f"📝 Entrée ajoutée à l'historique du joueur {joueur_id} depuis le site par {connecte()}.")
+                    message = "Entrée ajoutée à l'historique."
+
+            elif action == "retirer":
+                index = int(request.form.get("index", -1))
+                hist = profil_courant["historique"]
+                if 0 <= index < len(hist):
+                    entree = hist.pop(index)
+                    if entree.get("statut") == "Succès":
+                        profil_courant["total_reussies"] = max(0, profil_courant["total_reussies"] - 1)
+                    else:
+                        profil_courant["total_echouees"] = max(0, profil_courant["total_echouees"] - 1)
+                    deps["sauvegarder_profils"](guild_id, profils)
+                    deps["sauvegarder_log_disque"](f"🗑️ Entrée retirée de l'historique du joueur {joueur_id} depuis le site par {connecte()}.")
+                    message = "Entrée retirée de l'historique."
+                else:
+                    erreur = "Entrée introuvable."
+
+            elif action == "reset":
+                profil_courant["total_reussies"] = 0
+                profil_courant["total_echouees"] = 0
+                profil_courant["historique"] = []
+                deps["sauvegarder_profils"](guild_id, profils)
+                deps["sauvegarder_log_disque"](f"♻️ Profil du joueur {joueur_id} réinitialisé depuis le site par {connecte()}.")
+                message = "Profil réinitialisé."
+
         profils = deps["charger_profils"](guild_id)
         profil = profils.get(str(joueur_id))
         if not profil:
             abort(404)
+
         corps = render_template_string("""
         <h1>Historique — Joueur {{ joueur_id }}</h1>
         <p class="muted">Serveur {{ guild_id }} — {{ profil.total_reussies }} réussies / {{ profil.total_echouees }} échouées</p>
+        {% if message %}<div class="flash ok">{{ message }}</div>{% endif %}
+        {% if erreur %}<div class="flash erreur">{{ erreur }}</div>{% endif %}
+
+        {% if peut_modifier %}
+        <div class="card">
+          <h2 style="margin-top:0">Ajouter une entrée manuellement</h2>
+          <form method="post" class="row">
+            <input type="hidden" name="action" value="ajouter">
+            <select name="statut">
+              <option value="Succès">Succès</option>
+              <option value="Échec">Échec</option>
+            </select>
+            <select name="categorie">
+              <option value="commune">Commune</option>
+              <option value="moyenne">Moyenne</option>
+              <option value="difficile">Difficile</option>
+              <option value="royal">Royal</option>
+            </select>
+            <input name="texte" placeholder="Description de la mission" style="flex:1;min-width:220px" required>
+            <button type="submit">Ajouter</button>
+          </form>
+        </div>
+
+        <div class="card row" style="justify-content:space-between;">
+          <div><strong>Zone dangereuse</strong><div class="muted">Remet à zéro tout l'historique et les compteurs de ce joueur.</div></div>
+          <form method="post" class="inline" onsubmit="return confirm('Réinitialiser TOUT le profil de ce joueur ? Action irréversible.')">
+            <input type="hidden" name="action" value="reset">
+            <button class="danger" type="submit">Réinitialiser ce profil</button>
+          </form>
+        </div>
+        {% endif %}
+
         <table>
-          <tr><th>Date</th><th>Catégorie</th><th>Mission</th><th>Statut</th></tr>
+          <tr><th>Date</th><th>Catégorie</th><th>Mission</th><th>Statut</th>{% if peut_modifier %}<th></th>{% endif %}</tr>
           {% for h in profil.historique %}
           <tr>
             <td>{{ h.date }}</td>
             <td>{{ h.categorie }}</td>
             <td>{{ h.texte }}</td>
             <td>{{ h.statut }}</td>
+            {% if peut_modifier %}
+            <td>
+              <form method="post" class="inline" onsubmit="return confirm('Retirer cette entrée de l\\'historique ?')">
+                <input type="hidden" name="action" value="retirer">
+                <input type="hidden" name="index" value="{{ loop.index0 }}">
+                <button class="danger" type="submit">Retirer</button>
+              </form>
+            </td>
+            {% endif %}
           </tr>
           {% endfor %}
         </table>
-        """, profil=profil, joueur_id=joueur_id, guild_id=guild_id)
+        """, profil=profil, joueur_id=joueur_id, guild_id=guild_id, peut_modifier=peut_modifier, message=message, erreur=erreur)
         return page_html("Historique", corps, connecte(), compte.get("role"))
 
     # ---------- Admin : comptes du site (admin et plus) ----------
