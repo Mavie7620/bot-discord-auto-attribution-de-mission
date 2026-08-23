@@ -142,6 +142,31 @@ def extraire_duree(delai_texte):
 
     return timedelta(days=3)
 
+def barre_progression(temps_ecoule, duree_totale, longueur=12):
+    """Construit une barre de progression textuelle (🟩/⬛) à partir du temps
+    écoulé et de la durée totale d'une mission. Retourne (barre, ratio 0-1)."""
+    if duree_totale.total_seconds() <= 0:
+        ratio = 1.0
+    else:
+        ratio = temps_ecoule.total_seconds() / duree_totale.total_seconds()
+    ratio = max(0.0, min(1.0, ratio))
+    remplies = round(ratio * longueur)
+    barre = "🟩" * remplies + "⬛" * (longueur - remplies)
+    return barre, ratio
+
+def formater_duree(delta):
+    """Formate un timedelta en texte lisible 'Xj Xh Xmn Xs' (sans les unités à 0)."""
+    total = int(max(0, delta.total_seconds()))
+    jours, reste = divmod(total, 86400)
+    heures, reste = divmod(reste, 3600)
+    minutes, secondes = divmod(reste, 60)
+    parts = []
+    if jours: parts.append(f"{jours}j")
+    if heures: parts.append(f"{heures}h")
+    if minutes: parts.append(f"{minutes}mn")
+    if not parts or secondes: parts.append(f"{secondes}s")
+    return " ".join(parts)
+
 missions_actives = {}
 
 TEXTE_ECHEC = (
@@ -1993,6 +2018,8 @@ async def temps_mission(interaction: discord.Interaction, joueur: discord.Member
 
     delta = extraire_duree(duree)
     m_info = missions_actives[g_id][joueur.id]
+    ancienne_echeance = m_info["date_fin"]
+
     if retirer:
         m_info["date_fin"] -= delta
         m_info["duree_totale"] -= delta
@@ -2000,11 +2027,46 @@ async def temps_mission(interaction: discord.Interaction, joueur: discord.Member
         m_info["date_fin"] += delta
         m_info["duree_totale"] += delta
 
-    timestamp_discord = int(m_info["date_fin"].timestamp())
+    # Garde-fous : jamais de durée totale nulle/négative ni d'échéance déjà dans le passé
+    if m_info["duree_totale"].total_seconds() <= 0:
+        m_info["duree_totale"] = timedelta(seconds=1)
+    if m_info["date_fin"] <= datetime.now():
+        m_info["date_fin"] = datetime.now() + timedelta(seconds=1)
+
+    maintenant = datetime.now()
+    timestamp_ancien = int(ancienne_echeance.timestamp())
+    timestamp_nouveau = int(m_info["date_fin"].timestamp())
     verbe = "retiré" if retirer else "ajouté"
-    await interaction.response.send_message(
-        f"⏱️ **{duree}** {verbe} sur la mission de {joueur.mention}.\nNouvelle échéance : <t:{timestamp_discord}:R> (<t:{timestamp_discord}:f>)."
-    )
+    emoji_verbe = "➖" if retirer else "➕"
+    couleur = discord.Color.orange() if retirer else discord.Color.green()
+
+    temps_ecoule = maintenant - m_info["date_debut"]
+    barre, ratio = barre_progression(temps_ecoule, m_info["duree_totale"])
+    temps_restant_txt = formater_duree(m_info["date_fin"] - maintenant)
+
+    # Ré-arme les alertes si on redonne assez de marge, pour qu'elles se redéclenchent normalement
+    if not retirer:
+        if ratio < 0.5: m_info["alerte_moitie"] = False
+        if ratio < 0.75: m_info["alerte_un_quart"] = False
+
+    embed_temps = discord.Embed(title="⏱️ CHRONO DE MISSION MODIFIÉ", color=couleur)
+    embed_temps.add_field(name="🎯 Objectif", value=f"*{m_info['texte']}*", inline=False)
+    embed_temps.add_field(name=f"{emoji_verbe} Modification", value=f"**{duree}** {verbe} par {interaction.user.mention}", inline=False)
+    embed_temps.add_field(name="📆 Ancienne échéance", value=f"<t:{timestamp_ancien}:f>", inline=True)
+    embed_temps.add_field(name="🆕 Nouvelle échéance", value=f"<t:{timestamp_nouveau}:R>\n(<t:{timestamp_nouveau}:f>)", inline=True)
+    embed_temps.add_field(name="⏳ Temps restant", value=f"`{temps_restant_txt}`", inline=True)
+    embed_temps.add_field(name="📊 Progression du chrono", value=f"{barre} `{round(ratio * 100)}%`", inline=False)
+    embed_temps.set_thumbnail(url=joueur.display_avatar.url)
+    embed_temps.set_footer(text="Le décompte a été ajusté par l'administration — reste attentif à l'échéance.")
+
+    await interaction.response.send_message(f"✅ Temps mis à jour pour {joueur.mention}.", ephemeral=True)
+
+    salon_ticket = bot.get_channel(m_info["channel_id"]) or interaction.channel
+    try:
+        await salon_ticket.send(content=f"{joueur.mention}", embed=embed_temps)
+    except Exception as e:
+        await envoyer_log_proprietaire(bot, f"LOG ABSOLU - ERREUR NOTIF TEMPS MISSION : impossible de notifier le ticket de {joueur.name} sur {interaction.guild.name} ({e})")
+
     await envoyer_log_proprietaire(bot, f"LOG ABSOLU - TEMPS MISSION : {interaction.user.name} a {verbe} {duree} sur la mission de {joueur.name} sur {interaction.guild.name}")
 
 
