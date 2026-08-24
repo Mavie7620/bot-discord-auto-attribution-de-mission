@@ -1481,7 +1481,12 @@ def configurer_site(app, bot, deps):
 
         <script>
         (function () {
-          var GUILD_ID = {{ guild_id }};
+          // IMPORTANT : les ID Discord ("snowflakes") dépassent la limite
+          // des entiers exacts en JavaScript (Number.MAX_SAFE_INTEGER).
+          // Les embarquer comme nombre JS les fait arrondir silencieusement,
+          // ce qui envoie un guild_id légèrement faux à l'API et fait
+          // disparaître les missions. On les garde donc en chaîne partout.
+          var GUILD_ID = "{{ guild_id }}";
           var EMOJIS_CAT = {"commune": "🟢", "moyenne": "🔵", "difficile": "🟠", "royal": "🔴"};
           var conteneur = document.getElementById("missions-container");
           var videMsg = document.getElementById("missions-vide");
