@@ -7,6 +7,7 @@ import os
 import re
 import json
 import asyncio
+import threading
 from threading import Thread
 from flask import Flask
 from datetime import datetime, timedelta
@@ -200,6 +201,13 @@ def formater_duree(delta):
     return " ".join(parts)
 
 missions_actives = {}
+
+# Verrou partagé entre le thread Flask (site web) et le thread asyncio du
+# bot : les deux threads peuvent lire/modifier missions_actives en même
+# temps, ce qui n'est pas garanti thread-safe par défaut en Python.
+# Toute suppression/modification de missions_actives depuis site_web.py
+# ou depuis la boucle d'expiration automatique doit passer par ce verrou.
+verrou_missions = threading.Lock()
 
 TEXTE_ECHEC = (
     "⚖️ **[ ORDRE DE MISSION ÉCHOUÉ ]** ⚖️ \n"
@@ -772,59 +780,80 @@ async def gerer_expiration_automatique(guild, channel_id, joueur_id):
 @tasks.loop(seconds=1)
 async def verifier_temps_missions():
     maintenant = datetime.now()
-    
+
     for guild_id, j_dict in list(missions_actives.items()):
         guild = bot.get_guild(guild_id)
         if not guild: continue
         missions_a_retirer = []
 
         for joueur_id, m_info in list(j_dict.items()):
-            if m_info.get("en_attente", False): continue
-            
-            channel = bot.get_channel(m_info["channel_id"])
-            if not channel: continue
-            
-            duree_totale = m_info["duree_totale"]
-            date_debut = m_info["date_debut"]
-            date_fin = m_info["date_fin"]
-            temps_restant = date_fin - maintenant
-            temps_ecoule = maintenant - date_debut
+            try:
+                if m_info.get("en_attente", False): continue
 
-            if maintenant > date_fin:
-                missions_a_retirer.append(joueur_id)
-                profils = charger_profils(guild_id)
-                initialiser_profil(joueur_id, profils)
-                profils[str(joueur_id)]["total_echouees"] += 1
-                duree_secondes = (maintenant - date_debut).total_seconds()
-                ajouter_historique(joueur_id, profils, m_info["texte"], "Échec", m_info["cat"], duree_secondes)
-                sauvegarder_profils(guild_id, profils)
+                channel = bot.get_channel(m_info["channel_id"])
+                if not channel: continue
 
-                role_instructeur = discord.utils.get(guild.roles, name="[ 🎴[Instruction] ]")
-                mention_ins = role_instructeur.mention if role_instructeur else '@[ 🎴[Instruction] ]'
-                
-                msg_echec = (
-                    f"🚨 **MISSION ÉCHOUÉE** 🚨\nLe temps imparti est écoulé ! La mission de <@{joueur_id}> a échoué.\n"
-                    f"📢 {mention_ins}, un citoyen a failli à son devoir.\n\n{TEXTE_ECHEC}"
-                )
-                await channel.send(msg_echec, view=VueFermerTicket())
-                await envoyer_double_notification(guild, msg_echec, f"🚨 <@{joueur_id}> a dépassé le temps imparti pour sa mission : *\"{m_info['texte']}\"* !", joueur_id=joueur_id)
-                await envoyer_log_proprietaire(bot, f"LOG ABSOLU - TEMPS ECOULE : Mission échouée par dépassement pour {joueur_id} sur {guild.name}")
-                
-            elif temps_restant <= (duree_totale / 4) and not m_info["alerte_un_quart"]:
-                m_info["alerte_un_quart"] = True
-                m_info["alerte_moitie"] = True
-                jours = temps_restant.days
-                heures, reste = divmod(temps_restant.seconds, 3600)
-                minutes, secondes = divmod(reste, 60)
-                await channel.send(f"⏳ **CRITIQUE** <@{joueur_id}> : -25% du temps restant ! Reste : `{jours}j {heures}h {minutes}mn {secondes}s` !")
-                await envoyer_log_proprietaire(bot, f"LOG ABSOLU - ALERTE 25% : Temps critique pour le joueur {joueur_id} sur {guild.name}")
-            elif temps_ecoule >= (duree_totale / 2) and not m_info["alerte_moitie"]:
-                m_info["alerte_moitie"] = True
-                await channel.send(f"🌑 **MI-PARCOURS** <@{joueur_id}> : la moitié du temps s'est écoulée !")
+                duree_totale = m_info["duree_totale"]
+                date_debut = m_info["date_debut"]
+                date_fin = m_info["date_fin"]
+                temps_restant = date_fin - maintenant
+                temps_ecoule = maintenant - date_debut
 
-        for joueur_id in missions_a_retirer:
-            if joueur_id in missions_actives[guild_id]: 
-                del missions_actives[guild_id][joueur_id]
+                if maintenant > date_fin:
+                    print(f"[VERIFIER_TEMPS_MISSIONS] Expiration détectée : guild={guild_id} joueur={joueur_id} "
+                          f"date_fin={date_fin.isoformat()} maintenant={maintenant.isoformat()} "
+                          f"duree_totale={duree_totale} texte={m_info.get('texte')!r}")
+                    missions_a_retirer.append(joueur_id)
+                    profils = charger_profils(guild_id)
+                    initialiser_profil(joueur_id, profils)
+                    profils[str(joueur_id)]["total_echouees"] += 1
+                    duree_secondes = (maintenant - date_debut).total_seconds()
+                    ajouter_historique(joueur_id, profils, m_info["texte"], "Échec", m_info["cat"], duree_secondes)
+                    sauvegarder_profils(guild_id, profils)
+
+                    role_instructeur = discord.utils.get(guild.roles, name="[ 🎴[Instruction] ]")
+                    mention_ins = role_instructeur.mention if role_instructeur else '@[ 🎴[Instruction] ]'
+
+                    msg_echec = (
+                        f"🚨 **MISSION ÉCHOUÉE** 🚨\nLe temps imparti est écoulé ! La mission de <@{joueur_id}> a échoué.\n"
+                        f"📢 {mention_ins}, un citoyen a failli à son devoir.\n\n{TEXTE_ECHEC}"
+                    )
+                    await channel.send(msg_echec, view=VueFermerTicket())
+                    await envoyer_double_notification(guild, msg_echec, f"🚨 <@{joueur_id}> a dépassé le temps imparti pour sa mission : *\"{m_info['texte']}\"* !", joueur_id=joueur_id)
+                    await envoyer_log_proprietaire(bot, f"LOG ABSOLU - TEMPS ECOULE : Mission échouée par dépassement pour {joueur_id} sur {guild.name}")
+
+                elif temps_restant <= (duree_totale / 4) and not m_info["alerte_un_quart"]:
+                    m_info["alerte_un_quart"] = True
+                    m_info["alerte_moitie"] = True
+                    jours = temps_restant.days
+                    heures, reste = divmod(temps_restant.seconds, 3600)
+                    minutes, secondes = divmod(reste, 60)
+                    await channel.send(f"⏳ **CRITIQUE** <@{joueur_id}> : -25% du temps restant ! Reste : `{jours}j {heures}h {minutes}mn {secondes}s` !")
+                    await envoyer_log_proprietaire(bot, f"LOG ABSOLU - ALERTE 25% : Temps critique pour le joueur {joueur_id} sur {guild.name}")
+                elif temps_ecoule >= (duree_totale / 2) and not m_info["alerte_moitie"]:
+                    m_info["alerte_moitie"] = True
+                    await channel.send(f"🌑 **MI-PARCOURS** <@{joueur_id}> : la moitié du temps s'est écoulée !")
+            except Exception as e:
+                # Une erreur sur UNE mission ne doit jamais interrompre la
+                # boucle pour les autres missions/serveurs, et ne doit
+                # surtout jamais provoquer de suppression silencieuse.
+                print(f"[VERIFIER_TEMPS_MISSIONS] ERREUR sur guild={guild_id} joueur={joueur_id} : {e}")
+                continue
+
+        if missions_a_retirer:
+            with verrou_missions:
+                for joueur_id in missions_a_retirer:
+                    if guild_id in missions_actives and joueur_id in missions_actives[guild_id]:
+                        del missions_actives[guild_id][joueur_id]
+
+@verifier_temps_missions.error
+async def verifier_temps_missions_erreur(erreur):
+    # Par défaut, une exception non gérée arrête définitivement une
+    # tasks.loop sans que ça se voie côté site web (les missions restent
+    # simplement "figées" en mémoire). On journalise et on redémarre.
+    print(f"[VERIFIER_TEMPS_MISSIONS] La boucle a planté et va être redémarrée : {erreur}")
+    if not verifier_temps_missions.is_running():
+        verifier_temps_missions.start()
 
 class VueBoutonTicket(VueVerrouillable):
     def __init__(self):
@@ -1865,13 +1894,15 @@ def restaurer_donnees_backup(donnees, channel_fallback=None):
             f.write(f_contenu)
 
     global missions_actives
-    missions_actives.clear()
+    with verrou_missions:
+        missions_actives.clear()
 
     m_actives_sauvegardees = donnees.get("missions_actives", {})
     nb_restaurees = 0
     for str_g_id, j_dict in m_actives_sauvegardees.items():
         g_id = int(str_g_id)
-        missions_actives[g_id] = {}
+        with verrou_missions:
+            missions_actives[g_id] = {}
         guild_obj = bot.get_guild(g_id)
 
         for str_j_id, m_data in j_dict.items():
@@ -2307,6 +2338,7 @@ site_web.configurer_site(app, bot, {
     "initialiser_profil": initialiser_profil,
     "ajouter_historique": ajouter_historique,
     "missions_actives": missions_actives,
+    "verrou_missions": verrou_missions,
     "generer_backup_complet": generer_backup_complet,
     "restaurer_donnees_backup": restaurer_donnees_backup,
     "charger_logs_recents": charger_logs_recents,

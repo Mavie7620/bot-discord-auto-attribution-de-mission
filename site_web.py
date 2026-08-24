@@ -1345,11 +1345,16 @@ def configurer_site(app, bot, deps):
             for joueur_id, m in missions_actives.get(guild_id, {}).items()
         ]
         actives.sort(key=lambda x: x["date_fin"])
-        return jsonify({
+        reponse = jsonify({
             "actives": actives,
             "count": len(actives),
             "serveur_temps": int(datetime.now().timestamp()),
         })
+        # Empêche le navigateur (ou un éventuel cache intermédiaire) de
+        # resservir une ancienne réponse à cet endpoint interrogé en
+        # continu par le JS de la page "Missions en cours".
+        reponse.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        return reponse
 
     @app.route("/admin/missions-actives/<int:guild_id>", methods=["GET", "POST"])
     @role_required("instructeur")
@@ -1358,6 +1363,7 @@ def configurer_site(app, bot, deps):
         if not guild_autorise(compte, guild_id):
             abort(403)
         missions_actives = deps["missions_actives"]
+        verrou_missions = deps.get("verrou_missions")
         message = None
         erreur = None
         if request.method == "POST":
@@ -1395,7 +1401,13 @@ def configurer_site(app, bot, deps):
                         deps["ajouter_historique"](joueur_id, profils, m_info["texte"], "Échec", m_info["cat"], duree_secondes)
                         message = "Mission marquée comme échouée."
                     deps["sauvegarder_profils"](guild_id, profils)
-                    del missions_actives[guild_id][joueur_id]
+                    print(f"[SITE_WEB] Suppression manuelle : guild={guild_id} joueur={joueur_id} statut={statut} par {connecte()}.")
+                    if verrou_missions:
+                        with verrou_missions:
+                            if guild_id in missions_actives and joueur_id in missions_actives[guild_id]:
+                                del missions_actives[guild_id][joueur_id]
+                    elif joueur_id in missions_actives[guild_id]:
+                        del missions_actives[guild_id][joueur_id]
 
         g = discord.utils.get(bot.guilds, id=guild_id)
         actives = [
