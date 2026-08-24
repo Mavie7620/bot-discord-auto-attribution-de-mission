@@ -41,6 +41,7 @@ WELCOME_CHANNEL_ID = 1534604841660190792
 ATTENTE_MOOV_ID = 1534604587992875280
 SALON_PALAIS_ROYAL_ID = 1519322938430722129
 SALON_VALIDATION_MISSION_ID = 1534638388286853273
+SALON_ANNONCE_MAINTENANCE_ID = 1517995293944057867
 
 def get_file_name(guild_id):
     return f"valerius_missions_{guild_id}.txt"
@@ -109,6 +110,36 @@ def ajouter_historique(p_id, profils, texte, statut, cat="inconnu"):
         "categorie": cat,
         "date": datetime.now().strftime("%d/%m/%Y à %H:%M")
     })
+
+DELAI_MIN_REPETITION_MISSION = timedelta(days=7)
+
+def mission_recemment_donnee(guild_id, joueur_id, texte, delai=DELAI_MIN_REPETITION_MISSION):
+    """True si ce joueur a déjà eu cette mission (texte strictement
+    identique) sur ce serveur il y a moins de `delai` (par défaut 7 jours),
+    peu importe si elle a été réussie ou échouée."""
+    profils = charger_profils(guild_id)
+    profil = profils.get(str(joueur_id))
+    if not profil:
+        return False
+    limite = datetime.now() - delai
+    for entree in profil.get("historique", []):
+        if entree.get("texte") != texte:
+            continue
+        try:
+            date_entree = datetime.strptime(entree.get("date", ""), "%d/%m/%Y à %H:%M")
+        except (ValueError, TypeError):
+            continue
+        if date_entree >= limite:
+            return True
+    return False
+
+def choisir_mission_sans_repetition(guild_id, joueur_id, missions_liste, delai=DELAI_MIN_REPETITION_MISSION):
+    """Tire une mission au hasard dans `missions_liste` en excluant celles
+    que le joueur a déjà eues il y a moins de `delai`. S'il n'en reste
+    aucune de "fraîche" (catégorie trop restreinte), on retombe sur
+    l'ensemble complet plutôt que de bloquer l'attribution."""
+    fraiches = [m for m in missions_liste if not mission_recemment_donnee(guild_id, joueur_id, m["texte"], delai)]
+    return random.choice(fraiches) if fraiches else random.choice(missions_liste)
 
 def extraire_duree(delai_texte):
     """Parse une durée à partir d'un texte libre.
@@ -861,7 +892,7 @@ class VueChoixDifficulte(VueVerrouillable):
             await interaction.response.send_message(f"❌ Plus de mission disponible dans la catégorie `{cat.upper()}` sur ce serveur.", ephemeral=True)
             return
 
-        mission_choisie = random.choice(missions_dispo[cat])
+        mission_choisie = choisir_mission_sans_repetition(guild_id, self.joueur_id, missions_dispo[cat])
         duree = extraire_duree(mission_choisie["delai"])
         date_fin = datetime.now() + duree
         timestamp_discord = int(date_fin.timestamp())
@@ -1602,7 +1633,7 @@ async def attribuer_mission(interaction: discord.Interaction, joueur: discord.Me
         await interaction.response.send_message(f"❌ Plus aucune mission disponible dans la catégorie `{cat.upper()}` sur ce serveur.", ephemeral=True)
         return
 
-    mission_choisie = random.choice(missions_dispo[cat])
+    mission_choisie = choisir_mission_sans_repetition(guild_id, joueur.id, missions_dispo[cat])
     duree = extraire_duree(mission_choisie["delai"])
     date_fin = datetime.now() + duree
     timestamp_discord = int(date_fin.timestamp())
@@ -1738,9 +1769,10 @@ def generer_backup_complet():
     import glob
     fichiers_txt = glob.glob("valerius_missions_*.txt")
     fichiers_json = glob.glob("valerius_profils_*.json")
-    # Le code d'activation et les comptes du site web doivent eux aussi
-    # survivre à un redémarrage sur Render (disque non-persistant).
-    for f_extra in (VERROU_FILE, site_web.COMPTES_FILE, site_web.SECRET_KEY_FILE):
+    # Le code d'activation, les comptes du site web et le compteur anti
+    # brute-force doivent eux aussi survivre à un redémarrage sur Render
+    # (disque non-persistant).
+    for f_extra in (VERROU_FILE, site_web.COMPTES_FILE, site_web.SECRET_KEY_FILE, site_web.TENTATIVES_FILE):
         if os.path.exists(f_extra):
             fichiers_json.append(f_extra)
 
@@ -1927,8 +1959,9 @@ async def historique(interaction: discord.Interaction, joueur: discord.Member = 
     userData = profils[str(cible.id)]
     hist = userData["historique"]
     
-    embed = discord.Embed(title=f"📜 ARCHIVES ET PARCHEMIN — {cible.display_name}", color=discord.Color.blue())
+    embed = discord.Embed(title=f"📜 {cible.display_name}", description="**ARCHIVES ET PARCHEMIN**", color=discord.Color.blue())
     embed.set_thumbnail(url=cible.display_avatar.url)
+    embed.set_footer(text=f"ID Discord : {cible.id}")
     embed.add_field(name="📊 Bilan des Objectifs", value=f"🟢 **RÉUSSIES :** `{userData['total_reussies']}`\n🔴 **ÉCHOUÉES :** `{userData['total_echouees']}`", inline=False)
     
     if not hist:
@@ -2280,6 +2313,7 @@ site_web.configurer_site(app, bot, {
     "guildes_deverrouillees": guildes_deverrouillees,
     "charger_maintenance": charger_maintenance,
     "definir_maintenance": definir_maintenance,
+    "salon_annonce_maintenance_id": SALON_ANNONCE_MAINTENANCE_ID,
     "extraire_duree": extraire_duree,
 })
 

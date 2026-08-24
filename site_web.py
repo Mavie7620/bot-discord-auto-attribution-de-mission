@@ -10,30 +10,28 @@ des backups...) lui sont injectées via configurer_site(app, bot, deps)
 pour éviter tout import circulaire avec bot.py.
 
 ================= SYSTEME DE RÔLES =================
-Six rôles, du plus faible au plus fort :
-  recrue < membre < instructeur < admin < super_admin < proprietaire
+Trois rôles, du plus faible au plus fort :
+  malgache < instructeur < proprietaire
 
 - N'importe qui avec le lien peut créer un compte via /inscription.
-  Le compte créé est toujours "recrue" au départ, et l'inscrit doit
+  Le compte créé est toujours "malgache" au départ, et l'inscrit doit
   choisir le serveur Discord auquel il appartient. Ce choix est
   DÉFINITIF de son côté : lui seul ne peut plus le changer ensuite.
-- "instructeur" et plus : accède à /admin/serveurs, mais seulement
-  au(x) serveur(s) qui lui sont assignés (sauf proprietaire : tous).
-- "admin" et plus : peut en plus gérer le catalogue de missions et
-  les comptes du site (créer/modifier/supprimer), mais seulement
-  pour son propre serveur, et seulement des comptes d'un rôle
-  strictement inférieur au sien (impossible de créer/modifier un
-  compte super_admin ou proprietaire si on n'est pas soi-même
-  proprietaire). C'est un admin (ou plus) qui peut changer le
-  serveur assigné à un compte.
-- "super_admin" (Super Modo) : mêmes droits qu'un admin, mais
-  reste cantonné à SON SEUL serveur assigné — il n'a aucune vue
-  ni aucun accès sur les autres serveurs.
+- "malgache" : accès de base (/mon-profil, historique personnel)
+  + accès en lecture au catalogue de missions de son serveur
+  (/mon-catalogue).
+- "instructeur" et plus : accède à /admin/serveurs (scope limité à
+  son serveur assigné, sauf proprietaire : tous), peut gérer le
+  catalogue de missions (ajout/suppression) et les comptes du site
+  (créer/modifier/supprimer), mais seulement pour son propre
+  serveur, et seulement des comptes d'un rôle strictement inférieur
+  au sien (impossible de créer/modifier un compte proprietaire si
+  on n'est pas soi-même proprietaire).
 - "proprietaire" (Propriétaire) : seul rang avec un accès total et
   global, sur tous les serveurs, y compris les sauvegardes
   complètes (/admin/backup). C'est aussi le seul rang habilité à
-  attribuer le rôle "proprietaire" ou "super_admin" à un autre
-  compte, ou à changer le serveur assigné à n'importe quel compte.
+  attribuer le rôle "proprietaire" à un autre compte, ou à changer
+  le serveur assigné à n'importe quel compte.
   Le compte historique MAVIE7620 est toujours proprietaire.
 """
 import os
@@ -41,7 +39,7 @@ import json
 import secrets
 import functools
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import discord
 from flask import request, redirect, url_for, session, send_file, abort, render_template_string
@@ -49,17 +47,29 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 COMPTES_FILE = "valerius_comptes.json"
 SECRET_KEY_FILE = "valerius_secret.key"
+TENTATIVES_FILE = "valerius_tentatives_connexion.json"
 COMPTE_PROPRIETAIRE_LOGIN = "MAVIE7620"
 
-ROLES_ORDRE = ["recrue", "membre", "instructeur", "admin", "super_admin", "proprietaire"]
+ROLES_ORDRE = ["malgache", "instructeur", "proprietaire"]
 ROLE_LABELS = {
-    "recrue": "Recrue",
-    "membre": "Membre",
+    "malgache": "Malgache",
     "instructeur": "Instructeur",
-    "admin": "Admin",
-    "super_admin": "Super Modo",
     "proprietaire": "Propriétaire",
 }
+
+# ================= SÉCURITÉ : ANTI BRUTE-FORCE & HISTORIQUE =================
+MAX_TENTATIVES_CONNEXION = 6
+FENETRE_TENTATIVES = timedelta(minutes=10)
+DUREE_BLOCAGE_CONNEXION = timedelta(minutes=15)
+MAX_HISTORIQUE_CONNEXIONS = 20
+
+# ================= CONFIRMATION PAR MP DISCORD (actions sensibles) =================
+# Token -> {"code", "login_acteur", "expire", "description", "donnees_action"}.
+# Volontairement en mémoire (non persisté) : une confirmation en attente
+# n'a pas besoin de survivre à un redémarrage, elle expire en quelques
+# minutes de toute façon.
+CONFIRMATIONS_EN_ATTENTE = {}
+DUREE_VALIDITE_CONFIRMATION = timedelta(minutes=5)
 
 
 def niveau_role(role):
@@ -71,8 +81,8 @@ def niveau_role(role):
 
 def guild_autorise(compte, guild_id):
     """True si ce compte a le droit de voir/gérer les données de ce serveur.
-    Seul le rang Propriétaire a un accès global à tous les serveurs — le
-    Super Modo (super_admin), lui, reste limité à son unique serveur assigné."""
+    Seul le rang Propriétaire a un accès global à tous les serveurs — un
+    Instructeur, lui, reste limité à son unique serveur assigné."""
     if not compte:
         return False
     if compte.get("role") == "proprietaire":
@@ -82,19 +92,29 @@ def guild_autorise(compte, guild_id):
 
 # ================= GESTION DES COMPTES =================
 
+ANCIENS_ROLES_VERS_NOUVEAUX = {
+    "user": "malgache",
+    "recrue": "malgache",
+    "membre": "malgache",
+    "admin": "instructeur",
+    "super_admin": "instructeur",
+}
+
+
 def _migrer_comptes(comptes):
-    """Migration douce de l'ancien système (rôles 'admin'/'user') vers
-    la nouvelle hiérarchie à 5 rôles, sans casser les comptes existants."""
+    """Migration douce des anciens systèmes de rôles (5 puis 6 rôles) vers
+    la nouvelle hiérarchie à 3 rôles, sans casser les comptes existants."""
     modifie = False
     for login, c in comptes.items():
-        if c.get("role") == "user":
-            c["role"] = "membre"
+        role_actuel = c.get("role")
+        if role_actuel in ANCIENS_ROLES_VERS_NOUVEAUX:
+            c["role"] = ANCIENS_ROLES_VERS_NOUVEAUX[role_actuel]
             modifie = True
         if login == COMPTE_PROPRIETAIRE_LOGIN and c.get("role") != "proprietaire":
             c["role"] = "proprietaire"
             modifie = True
         if c.get("role") not in ROLES_ORDRE:
-            c["role"] = "recrue"
+            c["role"] = "malgache"
             modifie = True
         c.setdefault("guild_id", None)
         c.setdefault("discord_id", None)
@@ -121,6 +141,78 @@ def sauvegarder_comptes(comptes):
 
 def _generer_mot_de_passe():
     return secrets.token_urlsafe(9)
+
+
+def _obtenir_ip_visiteur():
+    """Adresse IP du visiteur. Render (comme la plupart des hébergeurs)
+    place le site derrière un proxy : la vraie IP arrive dans l'en-tête
+    X-Forwarded-For (la première de la liste), pas dans remote_addr."""
+    xff = request.headers.get("X-Forwarded-For", "")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.remote_addr or "inconnue"
+
+
+def _charger_tentatives():
+    if not os.path.exists(TENTATIVES_FILE):
+        return {}
+    try:
+        with open(TENTATIVES_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _sauvegarder_tentatives(tentatives):
+    with open(TENTATIVES_FILE, "w", encoding="utf-8") as f:
+        json.dump(tentatives, f, ensure_ascii=False)
+
+
+def _ip_bloquee(ip):
+    """Renvoie le nombre de secondes restantes si cette IP est actuellement
+    bloquée pour trop de tentatives de connexion échouées, sinon None."""
+    info = _charger_tentatives().get(ip)
+    if not info or not info.get("bloque_jusqu"):
+        return None
+    bloque_jusqu = datetime.fromisoformat(info["bloque_jusqu"])
+    if datetime.now() >= bloque_jusqu:
+        return None
+    return int((bloque_jusqu - datetime.now()).total_seconds())
+
+
+def _enregistrer_echec_connexion(ip):
+    """Incrémente le compteur d'échecs pour cette IP (fenêtre glissante de
+    FENETRE_TENTATIVES) et déclenche un blocage temporaire au-delà de
+    MAX_TENTATIVES_CONNEXION. Renvoie l'état à jour pour cette IP."""
+    tentatives = _charger_tentatives()
+    info = tentatives.get(ip, {"echecs": 0, "premiere_tentative": None, "bloque_jusqu": None})
+    maintenant = datetime.now()
+    premiere = datetime.fromisoformat(info["premiere_tentative"]) if info.get("premiere_tentative") else None
+    if not premiere or maintenant - premiere > FENETRE_TENTATIVES:
+        info = {"echecs": 1, "premiere_tentative": maintenant.isoformat(), "bloque_jusqu": None}
+    else:
+        info["echecs"] = info.get("echecs", 0) + 1
+    if info["echecs"] >= MAX_TENTATIVES_CONNEXION:
+        info["bloque_jusqu"] = (maintenant + DUREE_BLOCAGE_CONNEXION).isoformat()
+    tentatives[ip] = info
+    _sauvegarder_tentatives(tentatives)
+    return info
+
+
+def _reinitialiser_tentatives(ip):
+    tentatives = _charger_tentatives()
+    if ip in tentatives:
+        del tentatives[ip]
+        _sauvegarder_tentatives(tentatives)
+
+
+def _enregistrer_connexion_reussie(compte, ip):
+    """Ajoute une entrée à l'historique de connexions du compte (affiché
+    dans « Mon profil »), la plus récente en premier, limité aux
+    MAX_HISTORIQUE_CONNEXIONS dernières entrées."""
+    historique = compte.setdefault("historique_connexions", [])
+    historique.insert(0, {"date": datetime.now().strftime("%d/%m/%Y à %H:%M:%S"), "ip": ip})
+    del historique[MAX_HISTORIQUE_CONNEXIONS:]
 
 
 async def initialiser_compte_proprietaire(envoyer_log_proprietaire, bot):
@@ -173,18 +265,18 @@ STYLE = """
 <style>
   :root {
     color-scheme: dark;
-    --bg: #0f1015;
-    --bg-soft: #14151c;
-    --panel: #1b1c25;
-    --panel-2: #21222c;
-    --border: #2c2d3a;
-    --text: #edeef5;
-    --muted: #9294ab;
+    --bg: #060608;
+    --bg-soft: #0d0d11;
+    --panel: #161619;
+    --panel-2: #1e1e22;
+    --border: #2b2b30;
+    --text: #f2f2f4;
+    --muted: #94949c;
     --gold: #e8bd55;
     --gold-2: #f4d485;
-    --red: #ef5a56;
+    --red: #e50914;
     --green: #3fd68c;
-    --shadow: 0 10px 30px -12px rgba(0,0,0,0.55);
+    --shadow: 0 10px 30px -12px rgba(0,0,0,0.7);
     --font-title: "Cinzel", "Segoe UI", serif;
     --font-body: "Inter", "Segoe UI", -apple-system, Roboto, sans-serif;
   }
@@ -193,54 +285,53 @@ STYLE = """
   body {
     margin:0; font-family:var(--font-body);
     background:
-      radial-gradient(1200px 600px at 15% -10%, rgba(232,189,85,0.10), transparent 60%),
-      radial-gradient(900px 500px at 100% 0%, rgba(79,140,214,0.07), transparent 55%),
-      radial-gradient(800px 500px at 50% 100%, rgba(232,189,85,0.05), transparent 60%),
-      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cg fill='none' stroke='%23e8bd55' stroke-width='1' opacity='0.05'%3E%3Ccircle cx='90' cy='90' r='60'/%3E%3Cpath d='M90 25 L101 79 L155 90 L101 101 L90 155 L79 101 L25 90 L79 79 Z'/%3E%3C/g%3E%3C/svg%3E"),
+      radial-gradient(1100px 550px at 15% -10%, rgba(229,9,20,0.16), transparent 60%),
+      radial-gradient(900px 500px at 100% 0%, rgba(229,9,20,0.08), transparent 55%),
       var(--bg);
-    background-attachment: fixed, fixed, fixed, fixed, fixed;
-    background-size: auto, auto, auto, 180px 180px, auto;
+    background-attachment: fixed, fixed, fixed;
     color:var(--text); min-height:100vh; line-height:1.5;
     animation: fade-in .35s ease;
   }
   @keyframes fade-in { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
   nav {
     display:flex; align-items:center; gap:22px; padding:16px 28px;
-    background:rgba(20,21,28,0.75); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    background:rgba(6,6,8,0.82); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
     border-bottom:1px solid var(--border); position:sticky; top:0; z-index:10;
-    box-shadow: 0 4px 24px -10px rgba(0,0,0,0.6);
+    box-shadow: 0 4px 24px -10px rgba(0,0,0,0.75);
   }
   nav a {
-    color:var(--muted); text-decoration:none; font-size:14px; font-weight:500;
+    color:var(--muted); text-decoration:none; font-size:14px; font-weight:600;
     padding:7px 12px; border-radius:8px; transition:all .15s ease;
   }
   nav a:hover { color:#fff; background:var(--panel-2); }
   nav .brand {
-    font-family:var(--font-title); font-weight:700; font-size:18px; letter-spacing:1px; margin-right:auto;
+    font-family:var(--font-title); font-weight:700; font-size:19px; letter-spacing:1px; margin-right:auto;
     background:linear-gradient(135deg, var(--gold-2), var(--gold));
     -webkit-background-clip:text; background-clip:text; color:transparent;
-    text-shadow: 0 0 24px rgba(232,189,85,0.25);
+    text-shadow: 0 0 24px rgba(232,189,85,0.3);
   }
+  nav a.retour-pays { padding:7px 8px 7px 0; font-weight:600; }
+  nav .separateur-nav { color:var(--border); font-size:14px; margin-right:2px; }
   main { max-width:1000px; margin:36px auto; padding:0 22px 70px; }
-  h1 { font-family:var(--font-title); font-size:28px; margin:0 0 6px; font-weight:700; letter-spacing:.3px; }
-  h2 { font-family:var(--font-title); font-size:18px; color:#d7d8e6; margin-top:34px; margin-bottom:10px; font-weight:700; letter-spacing:.2px; }
+  h1 { font-family:var(--font-title); font-size:28px; margin:0 0 6px; font-weight:800; letter-spacing:.2px; }
+  h2 { font-family:var(--font-title); font-size:18px; color:#e4e4e8; margin-top:34px; margin-bottom:10px; font-weight:700; letter-spacing:.2px; }
   .card {
     position:relative; overflow:hidden;
     background:linear-gradient(180deg, var(--panel), var(--panel) 60%, var(--panel-2));
-    border:1px solid var(--border); border-radius:16px; padding:22px 24px; margin:16px 0;
+    border:1px solid var(--border); border-radius:14px; padding:22px 24px; margin:16px 0;
     box-shadow: var(--shadow); transition: border-color .2s ease, transform .15s ease, box-shadow .2s ease;
   }
   .card::before {
-    content:""; position:absolute; inset:0 0 auto 0; height:1px;
-    background:linear-gradient(90deg, transparent, rgba(232,189,85,0.5), transparent);
+    content:""; position:absolute; inset:0 0 auto 0; height:2px;
+    background:linear-gradient(90deg, transparent, rgba(229,9,20,0.6), transparent);
   }
-  .card:hover { border-color:#3a3c4c; box-shadow: 0 14px 34px -12px rgba(0,0,0,0.65); }
+  .card:hover { border-color:#3a3a40; transform:translateY(-2px); box-shadow: 0 16px 36px -12px rgba(0,0,0,0.8); }
   table { width:100%; border-collapse:collapse; margin-top:10px; }
   th, td { text-align:left; padding:12px 14px; border-bottom:1px solid var(--border); font-size:14px; vertical-align:middle; }
   th { color:var(--muted); font-weight:700; font-size:12px; text-transform:uppercase; letter-spacing:.5px; }
-  tr:hover td { background:rgba(255,255,255,0.02); }
+  tr:hover td { background:rgba(255,255,255,0.025); }
   input, select, button {
-    font-family:inherit; font-size:14px; padding:11px 15px; border-radius:10px;
+    font-family:inherit; font-size:14px; padding:11px 15px; border-radius:8px;
     border:1px solid var(--border); background:var(--bg-soft); color:var(--text);
     transition: border-color .15s ease, box-shadow .15s ease;
   }
@@ -250,7 +341,7 @@ STYLE = """
   button {
     background:linear-gradient(135deg, var(--gold-2), var(--gold));
     color:#1b1406; border:none; font-weight:700; cursor:pointer;
-    padding:12px 20px; letter-spacing:.2px;
+    padding:12px 20px; letter-spacing:.2px; border-radius:8px;
     box-shadow: 0 6px 16px -6px rgba(232,189,85,0.5);
     transition: transform .12s ease, box-shadow .12s ease, filter .12s ease;
   }
@@ -260,24 +351,21 @@ STYLE = """
     background:linear-gradient(135deg, #ef6b67, var(--red)); color:#fff;
     box-shadow: 0 6px 16px -6px rgba(239,90,86,0.5);
   }
-  button.danger:hover { box-shadow:0 10px 20px -6px rgba(239,90,86,0.6); }
+  button.danger:hover { filter:brightness(1.1); box-shadow:0 10px 20px -6px rgba(239,90,86,0.6); }
   button.secondary {
     background:var(--panel-2); color:var(--text); border:1px solid var(--border);
     box-shadow:none;
   }
-  button.secondary:hover { background:#2a2c38; box-shadow:none; }
-  .flash { padding:13px 16px; border-radius:12px; margin-bottom:16px; font-size:14px; font-weight:500; border:1px solid transparent; }
-  .flash.erreur { background:rgba(239,90,86,0.12); color:#ff9d9d; border-color:rgba(239,90,86,0.35); }
+  button.secondary:hover { background:#2a2a30; box-shadow:none; }
+  .flash { padding:13px 16px; border-radius:10px; margin-bottom:16px; font-size:14px; font-weight:500; border:1px solid transparent; }
+  .flash.erreur { background:rgba(229,9,20,0.14); color:#ff9da1; border-color:rgba(229,9,20,0.4); }
   .flash.ok { background:rgba(63,214,140,0.1); color:#8bf0c0; border-color:rgba(63,214,140,0.3); }
   .badge {
     display:inline-flex; align-items:center; padding:4px 12px; border-radius:20px;
     font-size:12px; font-weight:700; white-space:nowrap; letter-spacing:.2px;
   }
-  .badge.recrue { background:#2a2b38; color:var(--muted); }
-  .badge.membre { background:rgba(126,200,227,0.14); color:#7ec8e3; }
+  .badge.malgache { background:rgba(126,200,227,0.14); color:#7ec8e3; }
   .badge.instructeur { background:rgba(95,208,176,0.14); color:#5fd0b0; }
-  .badge.admin { background:rgba(232,189,85,0.14); color:var(--gold-2); }
-  .badge.super_admin { background:rgba(224,126,200,0.14); color:#e07ec8; }
   .badge.proprietaire {
     background:linear-gradient(135deg, rgba(255,209,102,0.2), rgba(255,209,102,0.08));
     color:#ffd166; border:1px solid rgba(255,209,102,0.5);
@@ -286,20 +374,20 @@ STYLE = """
   .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
   .muted { color:var(--muted); font-size:13px; }
   a.btnlink {
-    display:inline-flex; align-items:center; gap:6px; padding:11px 18px; border-radius:10px;
+    display:inline-flex; align-items:center; gap:6px; padding:11px 18px; border-radius:8px;
     background:var(--panel-2); border:1px solid var(--border); color:var(--text);
     text-decoration:none; font-size:14px; font-weight:600;
     transition: all .15s ease;
   }
-  a.btnlink:hover { background:#2a2c38; border-color:#3a3c4c; transform:translateY(-1px); }
+  a.btnlink:hover { background:#2a2a30; border-color:#3a3a40; transform:translateY(-1px); }
 
   .stats-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:14px; margin:16px 0; }
   .stat-card {
     background:linear-gradient(180deg, var(--panel), var(--panel-2));
-    border:1px solid var(--border); border-radius:14px; padding:18px 20px; box-shadow:var(--shadow);
+    border:1px solid var(--border); border-radius:12px; padding:18px 20px; box-shadow:var(--shadow);
     transition: transform .15s ease, border-color .15s ease;
   }
-  .stat-card:hover { transform:translateY(-2px); border-color:rgba(232,189,85,0.4); }
+  .stat-card:hover { transform:translateY(-2px); border-color:rgba(229,9,20,0.45); }
   .stat-card .valeur { font-family:var(--font-title); font-size:28px; font-weight:800; color:var(--gold-2); line-height:1.2; text-shadow:0 0 18px rgba(232,189,85,0.2); }
   .stat-card .label { font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.5px; margin-top:4px; }
 
@@ -308,14 +396,98 @@ STYLE = """
     font-size:13.5px; align-items:flex-start;
   }
   .log-entry:last-child { border-bottom:none; }
-  .log-entry:hover { background:rgba(255,255,255,0.02); }
+  .log-entry:hover { background:rgba(255,255,255,0.025); }
   .log-entry .date { color:var(--muted); white-space:nowrap; font-variant-numeric:tabular-nums; min-width:150px; }
   .log-entry .texte { color:#dcdde8; word-break:break-word; }
 
   .pill { display:inline-flex; align-items:center; gap:6px; padding:5px 12px; border-radius:20px; font-size:12px; font-weight:700; }
   .pill.on { background:rgba(63,214,140,0.14); color:#8bf0c0; }
-  .pill.off { background:rgba(239,90,86,0.14); color:#ff9d9d; }
+  .pill.off { background:rgba(229,9,20,0.16); color:#ff9da1; }
+
+  #grille-curseur {
+    position: fixed; inset: 0; z-index: 0; pointer-events: none;
+    display: grid;
+  }
+  .grille-case {
+    border: 1px solid rgba(229,9,20,0.05);
+    background: transparent;
+    transition: border-color .5s ease, box-shadow .5s ease;
+  }
+  .grille-case.actif {
+    border-color: rgba(229,9,20,0.4);
+    box-shadow: 0 0 4px rgba(229,9,20,0.3);
+    transition: border-color .06s ease, box-shadow .06s ease;
+  }
+  nav, main { position: relative; z-index: 1; }
 </style>
+<script>
+(function () {
+  var TAILLE_CASE = 46;
+  var conteneur, cases = [], colonnes = 0, lignes = 0, actives = [];
+
+  function construireGrille() {
+    var largeur = window.innerWidth, hauteur = window.innerHeight;
+    colonnes = Math.ceil(largeur / TAILLE_CASE);
+    lignes = Math.ceil(hauteur / TAILLE_CASE);
+    conteneur.style.gridTemplateColumns = "repeat(" + colonnes + ", 1fr)";
+    conteneur.style.gridTemplateRows = "repeat(" + lignes + ", 1fr)";
+    conteneur.innerHTML = "";
+    cases = new Array(colonnes * lignes);
+    var fragment = document.createDocumentFragment();
+    for (var i = 0; i < colonnes * lignes; i++) {
+      var c = document.createElement("div");
+      c.className = "grille-case";
+      cases[i] = c;
+      fragment.appendChild(c);
+    }
+    conteneur.appendChild(fragment);
+    actives = [];
+  }
+
+  function allumer(index) {
+    if (index >= 0 && index < cases.length) {
+      cases[index].classList.add("actif");
+      actives.push(index);
+    }
+  }
+
+  function surMouvement(e) {
+    if (!colonnes || !lignes) return;
+    var col = Math.floor(e.clientX / (window.innerWidth / colonnes));
+    var lig = Math.floor(e.clientY / (window.innerHeight / lignes));
+    col = Math.max(0, Math.min(colonnes - 1, col));
+    lig = Math.max(0, Math.min(lignes - 1, lig));
+
+    actives.forEach(function (i) { if (cases[i]) cases[i].classList.remove("actif"); });
+    actives = [];
+
+    var centre = lig * colonnes + col;
+    allumer(centre);
+    if (col > 0) allumer(centre - 1);
+    if (col < colonnes - 1) allumer(centre + 1);
+    if (lig > 0) allumer(centre - colonnes);
+    if (lig < lignes - 1) allumer(centre + colonnes);
+  }
+
+  function init() {
+    conteneur = document.getElementById("grille-curseur");
+    if (!conteneur) return;
+    construireGrille();
+    document.addEventListener("mousemove", surMouvement, { passive: true });
+    var redim;
+    window.addEventListener("resize", function () {
+      clearTimeout(redim);
+      redim = setTimeout(construireGrille, 200);
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();
+</script>
 """
 
 
@@ -326,7 +498,6 @@ def page_html(titre, corps, connecte=None, role=None):
         liens = []
         if niveau >= niveau_role("instructeur"):
             liens.append('<a href="/admin/serveurs">Serveurs</a>')
-        if niveau >= niveau_role("admin"):
             liens.append('<a href="/admin/comptes">Comptes</a>')
         if niveau >= niveau_role("proprietaire"):
             liens.append('<a href="/admin/dashboard">Tableau de bord</a>')
@@ -337,6 +508,7 @@ def page_html(titre, corps, connecte=None, role=None):
             liens.append('<a href="/admin/backup">Sauvegardes</a>')
         if niveau < niveau_role("instructeur"):
             liens.append('<a href="/mon-profil">Mon profil</a>')
+            liens.append('<a href="/mon-catalogue">Catalogue</a>')
         badge_icone = "👑 " if role == "proprietaire" else ""
         badge = f'<span class="badge {role}">{badge_icone}{ROLE_LABELS.get(role, role)}</span>' if role else ""
         nav_liens = "".join(liens) + f'<span class="muted">{connecte}</span>{badge}<a href="/deconnexion">Déconnexion</a>'
@@ -353,10 +525,205 @@ def page_html(titre, corps, connecte=None, role=None):
 {STYLE}
 </head>
 <body>
-<nav><span class="brand">⚖️ VALERIUS</span>{nav_liens}</nav>
+<div id="grille-curseur"></div>
+<nav><a href="/" class="retour-pays" title="Retour au portail Madagascar"><img class="drapeau-nav" src="/drapeau.png" alt="Drapeau"> Madagascar</a><span class="separateur-nav">›</span><span class="brand">⚖️ VALERIUS</span>{nav_liens}</nav>
 <main>
 {corps}
 </main>
+</body>
+</html>"""
+
+
+# ================= PORTAIL PAYS (page d'accueil "Madagascar") =================
+# Le site n'est plus directement "Valerius" : Valerius devient une zone parmi
+# d'autres, accessible depuis le portail du pays. D'autres zones pourront
+# être ajoutées simplement à la liste ZONES_PAYS ci-dessous.
+
+ZONES_PAYS = [
+    {
+        "id": "valerius",
+        "nom": "Valerius",
+        "icone": "⚖️",
+        "description": "Système d'attribution de missions et de gestion administrative.",
+        "url": "/valerius",
+        "disponible": True,
+    },
+    {
+        "id": "zone-2",
+        "nom": "???",
+        "icone": "🔒",
+        "description": "Zone en préparation.",
+        "url": None,
+        "disponible": False,
+    },
+    {
+        "id": "zone-3",
+        "nom": "???",
+        "icone": "🔒",
+        "description": "Zone en préparation.",
+        "url": None,
+        "disponible": False,
+    },
+]
+
+STYLE_PAYS = """
+<style>
+  .pays-body {
+    min-height:100vh; display:flex; flex-direction:column; align-items:center;
+    justify-content:center; padding:60px 22px; position:relative; z-index:1;
+    text-align:center;
+  }
+  .pays-drapeau {
+    display:block; width:96px; height:52px; object-fit:contain; border-radius:8px;
+    margin:0 auto 26px; box-shadow:0 8px 24px -8px rgba(0,0,0,0.7); border:1px solid rgba(255,255,255,0.12);
+    background:#000; padding:4px; image-rendering:pixelated; image-rendering:crisp-edges;
+  }
+  nav .drapeau-nav {
+    display:inline-block; width:24px; height:13px; object-fit:contain; border-radius:3px;
+    border:1px solid rgba(255,255,255,0.15); vertical-align:middle; margin-right:6px;
+    background:#000; image-rendering:pixelated; image-rendering:crisp-edges;
+  }
+  .pays-eyebrow {
+    font-size:12px; letter-spacing:3px; text-transform:uppercase; color:var(--muted);
+    font-weight:700; margin-bottom:10px;
+  }
+  .pays-titre {
+    font-family:var(--font-title); font-weight:800; letter-spacing:2px;
+    font-size:clamp(40px, 8vw, 74px); margin:0 0 14px; line-height:1;
+    background:linear-gradient(135deg, var(--gold-2), var(--gold) 55%, #ff9da1);
+    -webkit-background-clip:text; background-clip:text; color:transparent;
+    text-shadow:0 0 60px rgba(232,189,85,0.25);
+    animation: pays-apparait .6s ease;
+  }
+  @keyframes pays-apparait { from { opacity:0; transform:translateY(10px); } to { opacity:1; transform:none; } }
+  .pays-sous-titre { color:var(--muted); font-size:15px; max-width:480px; margin:0 auto 48px; }
+
+  .zones-grid {
+    display:grid; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr));
+    gap:22px; width:100%; max-width:900px;
+  }
+
+  .zone-carte {
+    position:relative; border-radius:18px; padding:2px; text-decoration:none; color:inherit;
+    background:linear-gradient(140deg, rgba(232,189,85,0.55), rgba(229,9,20,0.35), rgba(232,189,85,0.15));
+    box-shadow:0 20px 45px -18px rgba(0,0,0,0.85);
+    transition: transform .22s cubic-bezier(.2,.8,.2,1), box-shadow .22s ease;
+    display:block; overflow:hidden;
+  }
+  .zone-carte:hover { transform:translateY(-6px) scale(1.015); box-shadow:0 28px 60px -16px rgba(232,189,85,0.28); }
+  .zone-carte .zone-interieur {
+    position:relative; border-radius:16px; padding:34px 26px 30px;
+    background:linear-gradient(180deg, var(--panel), var(--panel-2) 120%);
+    height:100%; overflow:hidden;
+  }
+  .zone-carte .zone-interieur::after {
+    content:""; position:absolute; inset:-40% -40% auto auto; width:180px; height:180px;
+    background:radial-gradient(circle, rgba(232,189,85,0.22), transparent 70%);
+    transition: opacity .25s ease; opacity:.5;
+  }
+  .zone-carte:hover .zone-interieur::after { opacity:1; }
+  .zone-icone {
+    font-size:34px; width:64px; height:64px; display:flex; align-items:center; justify-content:center;
+    margin:0 auto 16px; border-radius:16px;
+    background:linear-gradient(135deg, rgba(232,189,85,0.18), rgba(232,189,85,0.05));
+    border:1px solid rgba(232,189,85,0.35);
+    filter:drop-shadow(0 0 14px rgba(232,189,85,0.35));
+  }
+  .zone-nom {
+    font-family:var(--font-title); font-weight:700; font-size:21px; letter-spacing:.5px;
+    margin-bottom:8px; color:var(--text);
+  }
+  .zone-desc { font-size:13px; color:var(--muted); line-height:1.5; min-height:38px; }
+  .zone-cta {
+    margin-top:18px; display:inline-flex; align-items:center; gap:6px; font-size:12.5px;
+    font-weight:700; letter-spacing:.5px; text-transform:uppercase; color:var(--gold-2);
+  }
+  .zone-cta svg { transition: transform .2s ease; }
+  .zone-carte:hover .zone-cta svg { transform:translateX(4px); }
+
+  .zone-carte.verrouillee {
+    background:linear-gradient(140deg, rgba(255,255,255,0.08), rgba(255,255,255,0.02));
+    cursor:not-allowed; box-shadow:0 12px 30px -18px rgba(0,0,0,0.8);
+  }
+  .zone-carte.verrouillee:hover { transform:none; box-shadow:0 12px 30px -18px rgba(0,0,0,0.8); }
+  .zone-carte.verrouillee .zone-interieur::after { display:none; }
+  .zone-carte.verrouillee .zone-icone {
+    background:var(--panel-2); border-color:var(--border); filter:none; opacity:.6;
+  }
+  .zone-carte.verrouillee .zone-nom, .zone-carte.verrouillee .zone-desc { opacity:.45; }
+  .zone-carte.verrouillee .zone-cta { color:var(--muted); }
+
+  .pays-pied { margin-top:56px; font-size:12px; color:var(--muted); letter-spacing:.3px; }
+  a.retour-pays {
+    color:var(--muted) !important; font-size:13px !important; display:flex; align-items:center; gap:6px;
+  }
+</style>
+"""
+
+
+def _carte_zone_html(zone):
+    if zone["disponible"]:
+        return f"""
+        <a class="zone-carte" href="{zone['url']}">
+          <div class="zone-interieur">
+            <div class="zone-icone">{zone['icone']}</div>
+            <div class="zone-nom">{zone['nom']}</div>
+            <div class="zone-desc">{zone['description']}</div>
+            <div class="zone-cta">Accéder à la zone
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
+            </div>
+          </div>
+        </a>"""
+    return f"""
+        <div class="zone-carte verrouillee">
+          <div class="zone-interieur">
+            <div class="zone-icone">{zone['icone']}</div>
+            <div class="zone-nom">{zone['nom']}</div>
+            <div class="zone-desc">{zone['description']}</div>
+            <div class="zone-cta">Bientôt disponible</div>
+          </div>
+        </div>"""
+
+
+def page_accueil_pays(connecte=None, role=None):
+    """Portail du pays : réservé aux comptes connectés (voir @login_required
+    sur la route "/"). Affiche les zones auxquelles le compte peut accéder."""
+    cartes = "".join(_carte_zone_html(z) for z in ZONES_PAYS)
+    nav_html = ""
+    if connecte:
+        badge_icone = "👑 " if role == "proprietaire" else ""
+        badge = f'<span class="badge {role}">{badge_icone}{ROLE_LABELS.get(role, role)}</span>' if role else ""
+        nav_html = (
+            '<nav><span class="brand">🇲🇬 MADAGASCAR</span>'
+            f'<span class="muted">{connecte}</span>{badge}'
+            '<a href="/deconnexion">Déconnexion</a></nav>'
+        )
+    return f"""<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Madagascar — Portail des zones</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="icon" href="/drapeau.png">
+{STYLE}
+{STYLE_PAYS}
+</head>
+<body>
+<div id="grille-curseur"></div>
+{nav_html}
+<div class="pays-body">
+  <img class="pays-drapeau" src="/drapeau.png" alt="Drapeau de Madagascar">
+  <div class="pays-eyebrow">Portail officiel</div>
+  <h1 class="pays-titre">MADAGASCAR</h1>
+  <p class="pays-sous-titre">Choisis une zone pour y accéder. D'autres zones ouvriront prochainement.</p>
+  <div class="zones-grid">
+    {cartes}
+  </div>
+  <div class="pays-pied">🇲🇬 Madagascar — connecté en tant que {connecte or ''}</div>
+</div>
 </body>
 </html>"""
 
@@ -371,6 +738,28 @@ def configurer_site(app, bot, deps):
 
     def connecte():
         return session.get("login")
+
+    def annoncer_maintenance(actif):
+        """Envoie un message dans le salon d'annonce dédié quand le mode
+        maintenance est activé ou désactivé depuis le site."""
+        channel_id = deps.get("salon_annonce_maintenance_id")
+        if not channel_id:
+            return
+        channel = bot.get_channel(channel_id)
+        if not channel:
+            return
+        texte = (
+            "🛠️ **VALERIUS PASSE EN MAINTENANCE**\n"
+            "Le bot est temporairement indisponible le temps des réglages, merci de votre patience !"
+            if actif else
+            "✅ **FIN DE LA MAINTENANCE**\n"
+            "Valerius est de nouveau pleinement opérationnel."
+        )
+        try:
+            future = asyncio.run_coroutine_threadsafe(channel.send(texte), bot.loop)
+            future.result(timeout=10)
+        except Exception:
+            pass
 
     def compte_connecte():
         login = connecte()
@@ -394,7 +783,7 @@ def configurer_site(app, bot, deps):
 
     def role_required(min_role):
         """Exige d'être connecté ET d'avoir au moins ce rôle dans la
-        hiérarchie recrue < membre < instructeur < admin < super_admin < proprietaire."""
+        hiérarchie malgache < instructeur < proprietaire."""
         def decorateur(f):
             @functools.wraps(f)
             def wrapper(*a, **kw):
@@ -414,15 +803,38 @@ def configurer_site(app, bot, deps):
 
     # ---------- Authentification ----------
 
+    @app.route("/drapeau.png")
+    def drapeau_image():
+        """Sert l'image du drapeau depuis la racine du dépôt (à côté de
+        bot.py), sans exposer le reste des fichiers du dépôt. Route
+        publique : utilisée aussi sur les pages de connexion/inscription,
+        avant que le visiteur ait un compte."""
+        chemin = os.path.join(os.path.dirname(os.path.abspath(__file__)), "drapeau.png")
+        if not os.path.exists(chemin):
+            abort(404)
+        return send_file(chemin, mimetype="image/png")
+
     @app.route("/")
+    @login_required
     def racine():
-        if connecte():
-            compte = compte_connecte()
-            if compte:
-                if niveau_role(compte.get("role")) >= niveau_role("instructeur"):
-                    return redirect(url_for("admin_serveurs"))
-                return redirect(url_for("mon_profil"))
-        return redirect(url_for("connexion"))
+        """Portail du pays : point d'entrée du site. Réservé aux comptes
+        connectés — @login_required renvoie vers /connexion sinon (et vers
+        le changement de mot de passe si celui-ci est encore temporaire).
+        Présente les zones auxquelles le compte a accès (Valerius, puis
+        d'autres à venir)."""
+        compte = compte_connecte()
+        return page_accueil_pays(connecte(), compte.get("role") if compte else None)
+
+    @app.route("/valerius")
+    @login_required
+    def valerius_entree():
+        """Entrée dans la zone Valerius : redirige le compte connecté vers
+        la bonne page selon son rôle. Protégée par @login_required comme
+        toute zone du portail — jamais accessible sans compte."""
+        compte = compte_connecte()
+        if niveau_role(compte.get("role")) >= niveau_role("instructeur"):
+            return redirect(url_for("admin_serveurs"))
+        return redirect(url_for("mon_profil"))
 
     @app.route("/inscription", methods=["GET", "POST"])
     def inscription():
@@ -448,7 +860,7 @@ def configurer_site(app, bot, deps):
             else:
                 comptes[login] = {
                     "password_hash": generate_password_hash(mdp),
-                    "role": "recrue",
+                    "role": "malgache",
                     "discord_id": discord_id,
                     "guild_id": guild_id,
                     "must_change_password": False
@@ -457,12 +869,12 @@ def configurer_site(app, bot, deps):
                 session.clear()
                 session["login"] = login
                 session.permanent = True
-                return redirect(url_for("mon_profil"))
+                return redirect(url_for("racine"))
         guilds = list(bot.guilds)
         corps = render_template_string("""
         <div class="card" style="max-width:440px;margin:60px auto;">
           <h1>Créer un compte</h1>
-          <p class="muted">Ton compte sera créé avec le rôle <strong>Recrue</strong>. Un administrateur pourra ensuite te faire progresser.</p>
+          <p class="muted">Ton compte sera créé avec le rôle <strong>Malgache</strong>. Un instructeur pourra ensuite te faire progresser.</p>
           {% if erreur %}<div class="flash erreur">{{ erreur }}</div>{% endif %}
           {% if not guilds %}
           <div class="flash erreur">Le bot n'est connecté à aucun serveur pour l'instant. Réessaie plus tard.</div>
@@ -493,19 +905,35 @@ def configurer_site(app, bot, deps):
     def connexion():
         erreur = None
         if request.method == "POST":
-            login = request.form.get("login", "").strip()
-            mdp = request.form.get("mot_de_passe", "")
-            compte = charger_comptes().get(login)
-            if compte and check_password_hash(compte["password_hash"], mdp):
-                session.clear()
-                session["login"] = login
-                session.permanent = True
-                if compte.get("must_change_password"):
-                    return redirect(url_for("changer_mot_de_passe"))
-                if niveau_role(compte.get("role")) >= niveau_role("instructeur"):
-                    return redirect(url_for("admin_serveurs"))
-                return redirect(url_for("mon_profil"))
-            erreur = "Identifiant ou mot de passe incorrect."
+            ip = _obtenir_ip_visiteur()
+            secondes_restantes = _ip_bloquee(ip)
+            if secondes_restantes:
+                minutes_restantes = max(1, -(-secondes_restantes // 60))
+                erreur = (f"Trop de tentatives échouées depuis cette adresse. "
+                          f"Réessaie dans environ {minutes_restantes} minute(s).")
+            else:
+                login = request.form.get("login", "").strip()
+                mdp = request.form.get("mot_de_passe", "")
+                comptes = charger_comptes()
+                compte = comptes.get(login)
+                if compte and check_password_hash(compte["password_hash"], mdp):
+                    _reinitialiser_tentatives(ip)
+                    _enregistrer_connexion_reussie(compte, ip)
+                    comptes[login] = compte
+                    sauvegarder_comptes(comptes)
+                    session.clear()
+                    session["login"] = login
+                    session.permanent = True
+                    if compte.get("must_change_password"):
+                        return redirect(url_for("changer_mot_de_passe"))
+                    return redirect(url_for("racine"))
+                info = _enregistrer_echec_connexion(ip)
+                deps["sauvegarder_log_disque"](f"⚠️ Tentative de connexion échouée pour « {login} » depuis {ip}.")
+                if info["echecs"] >= MAX_TENTATIVES_CONNEXION:
+                    erreur = (f"Trop de tentatives échouées. Cette adresse est bloquée "
+                              f"pendant {int(DUREE_BLOCAGE_CONNEXION.total_seconds() // 60)} minutes.")
+                else:
+                    erreur = "Identifiant ou mot de passe incorrect."
         corps = render_template_string("""
         <div class="card" style="max-width:360px;margin:60px auto;">
           <h1>Connexion</h1>
@@ -516,9 +944,74 @@ def configurer_site(app, bot, deps):
             <button type="submit" style="width:100%">Se connecter</button>
           </form>
           <p class="muted" style="text-align:center;margin-top:14px;"><a href="/inscription">Créer un compte</a></p>
+          <p class="muted" style="text-align:center;margin-top:6px;"><a href="/mot-de-passe-oublie">Mot de passe oublié ?</a></p>
         </div>
         """, erreur=erreur)
         return page_html("Connexion", corps)
+
+    @app.route("/mot-de-passe-oublie", methods=["GET", "POST"])
+    def mot_de_passe_oublie():
+        """Réinitialisation en libre-service. Comme le site n'a pas de
+        système d'e-mail, le nouveau mot de passe temporaire est envoyé
+        en message privé Discord au compte relié (discord_id), sur le
+        même principe que la création du compte propriétaire.
+        Le message affiché est volontairement générique dans tous les
+        cas (compte inexistant, non relié à Discord, DM impossible...)
+        pour ne jamais révéler si un identifiant existe sur le site."""
+        message = None
+        erreur = None
+        if request.method == "POST":
+            login = request.form.get("login", "").strip()
+            comptes = charger_comptes()
+            compte = comptes.get(login)
+            if compte and compte.get("discord_id"):
+                try:
+                    discord_id = int(compte["discord_id"])
+                    mot_de_passe_genere = _generer_mot_de_passe()
+
+                    async def _envoyer_dm():
+                        utilisateur = bot.get_user(discord_id) or await bot.fetch_user(discord_id)
+                        await utilisateur.send(
+                            "🔑 **Réinitialisation de mot de passe — Site Valerius**\n"
+                            f"Identifiant : `{login}`\n"
+                            f"Nouveau mot de passe temporaire : `{mot_de_passe_genere}`\n"
+                            "⚠️ Il te sera demandé de le changer dès ta prochaine connexion.\n"
+                            "Si tu n'es pas à l'origine de cette demande, préviens un instructeur."
+                        )
+
+                    future = asyncio.run_coroutine_threadsafe(_envoyer_dm(), bot.loop)
+                    future.result(timeout=10)
+
+                    # Le mot de passe n'est mis à jour qu'une fois le DM
+                    # confirmé envoyé, pour ne jamais bloquer l'accès à
+                    # un compte si l'envoi Discord échoue silencieusement.
+                    comptes[login]["password_hash"] = generate_password_hash(mot_de_passe_genere)
+                    comptes[login]["must_change_password"] = True
+                    sauvegarder_comptes(comptes)
+                    deps["sauvegarder_log_disque"](f"🔑 Mot de passe réinitialisé via « mot de passe oublié » pour « {login} ».")
+                except Exception:
+                    pass
+            message = ("Si un compte existe avec cet identifiant et qu'il est relié à un compte Discord, "
+                       "un nouveau mot de passe temporaire vient de lui être envoyé en message privé sur Discord.")
+        corps = render_template_string("""
+        <div class="card" style="max-width:400px;margin:60px auto;">
+          <h1>Mot de passe oublié</h1>
+          <p class="muted">Indique ton identifiant : si ton compte est relié à ton Discord, tu recevras un nouveau mot de passe temporaire par message privé.</p>
+          {% if message %}<div class="flash ok">{{ message }}</div>{% endif %}
+          {% if erreur %}<div class="flash erreur">{{ erreur }}</div>{% endif %}
+          {% if not message %}
+          <form method="post">
+            <p><input name="login" placeholder="Identifiant" required style="width:100%"></p>
+            <button type="submit" style="width:100%">Envoyer un nouveau mot de passe</button>
+          </form>
+          {% endif %}
+          <p class="muted" style="text-align:center;margin-top:14px;">
+            Ton compte n'est relié à aucun Discord, ou tu n'as rien reçu ? Contacte un instructeur pour qu'il réinitialise ton mot de passe manuellement.<br>
+            <a href="/connexion">← Retour à la connexion</a>
+          </p>
+        </div>
+        """, message=message, erreur=erreur)
+        return page_html("Mot de passe oublié", corps)
 
     @app.route("/deconnexion")
     def deconnexion():
@@ -594,13 +1087,13 @@ def configurer_site(app, bot, deps):
         </div>
         {% endfor %}
         """, guilds=guilds, super_admin=(compte.get("role") == "proprietaire"),
-             peut_editer_catalogue=(niveau_role(compte.get("role")) >= niveau_role("admin")))
+             peut_editer_catalogue=(niveau_role(compte.get("role")) >= niveau_role("instructeur")))
         return page_html("Serveurs", corps, connecte(), compte.get("role"))
 
-    # ---------- Catalogue de missions (admin et plus, scope serveur) ----------
+    # ---------- Catalogue de missions (instructeur et plus, scope serveur) ----------
 
     @app.route("/admin/missions/<int:guild_id>", methods=["GET", "POST"])
-    @role_required("admin")
+    @role_required("instructeur")
     def admin_missions(guild_id):
         compte = compte_connecte()
         if not guild_autorise(compte, guild_id):
@@ -784,16 +1277,29 @@ def configurer_site(app, bot, deps):
         if not guild_autorise(compte, guild_id):
             abort(403)
         profils = deps["charger_profils"](guild_id)
+        g = discord.utils.get(bot.guilds, id=guild_id)
+        noms = {}
+        if g:
+            for jid in profils.keys():
+                m = g.get_member(int(jid)) if jid.isdigit() else None
+                if m:
+                    noms[jid] = m.display_name
         corps = render_template_string("""
         <h1>Profils des joueurs</h1>
         <p class="muted">Serveur {{ guild_id }} — {{ profils|length }} profil(s)</p>
         {% if not profils %}<div class="card">Aucun profil enregistré sur ce serveur.</div>{% endif %}
         {% if profils %}
         <table>
-          <tr><th>Joueur (ID)</th><th>Réussies</th><th>Échouées</th><th></th></tr>
+          <tr><th>Joueur</th><th>Réussies</th><th>Échouées</th><th></th></tr>
           {% for jid, p in profils.items() %}
           <tr>
-            <td>{{ jid }}</td>
+            <td>
+              {% if noms.get(jid) %}
+              <strong style="font-size:15px;">{{ noms[jid] }}</strong><div class="muted" style="font-size:11px;">{{ jid }}</div>
+              {% else %}
+              {{ jid }}
+              {% endif %}
+            </td>
             <td>{{ p.total_reussies }}</td>
             <td>{{ p.total_echouees }}</td>
             <td><a class="btnlink" href="/admin/profils/{{ guild_id }}/{{ jid }}">Historique</a></td>
@@ -801,7 +1307,7 @@ def configurer_site(app, bot, deps):
           {% endfor %}
         </table>
         {% endif %}
-        """, profils=profils, guild_id=guild_id)
+        """, profils=profils, guild_id=guild_id, noms=noms)
         return page_html("Profils", corps, connecte(), compte.get("role"))
 
     @app.route("/admin/profils/<int:guild_id>/<joueur_id>", methods=["GET", "POST"])
@@ -810,7 +1316,7 @@ def configurer_site(app, bot, deps):
         compte = compte_connecte()
         if not guild_autorise(compte, guild_id):
             abort(403)
-        peut_modifier = niveau_role(compte.get("role")) >= niveau_role("admin")
+        peut_modifier = niveau_role(compte.get("role")) >= niveau_role("instructeur")
         message = None
         erreur = None
 
@@ -867,8 +1373,20 @@ def configurer_site(app, bot, deps):
         if not profil:
             abort(404)
 
+        g = discord.utils.get(bot.guilds, id=guild_id)
+        pseudo_joueur = None
+        if g and str(joueur_id).isdigit():
+            m = g.get_member(int(joueur_id))
+            if m:
+                pseudo_joueur = m.display_name
+
         corps = render_template_string("""
+        {% if pseudo_joueur %}
+        <h1 style="margin-bottom:2px;">{{ pseudo_joueur }}</h1>
+        <p class="muted" style="font-size:11px;margin-top:0;">ID : {{ joueur_id }}</p>
+        {% else %}
         <h1>Historique — Joueur {{ joueur_id }}</h1>
+        {% endif %}
         <p class="muted">Serveur {{ guild_id }} — {{ profil.total_reussies }} réussies / {{ profil.total_echouees }} échouées</p>
         {% if message %}<div class="flash ok">{{ message }}</div>{% endif %}
         {% if erreur %}<div class="flash erreur">{{ erreur }}</div>{% endif %}
@@ -922,23 +1440,71 @@ def configurer_site(app, bot, deps):
           </tr>
           {% endfor %}
         </table>
-        """, profil=profil, joueur_id=joueur_id, guild_id=guild_id, peut_modifier=peut_modifier, message=message, erreur=erreur)
+        """, profil=profil, joueur_id=joueur_id, guild_id=guild_id, peut_modifier=peut_modifier, message=message, erreur=erreur, pseudo_joueur=pseudo_joueur)
         return page_html("Historique", corps, connecte(), compte.get("role"))
 
-    # ---------- Admin : comptes du site (admin et plus) ----------
+    # ---------- Admin : comptes du site (instructeur et plus) ----------
+
+    def _envoyer_code_confirmation(acteur, description, donnees_action):
+        """Génère un code de confirmation à 6 chiffres pour une action
+        sensible (suppression de compte, changement de rôle) et l'envoie
+        par MP Discord à l'acteur — celui qui vient de déclencher l'action,
+        pas la cible. Renvoie le token à valider ensuite via l'action
+        "confirmer", ou None si l'envoi n'a pas pu avoir lieu (pas de
+        compte Discord relié à l'acteur, DM impossible...) — l'appelant
+        doit alors refuser l'action plutôt que de l'exécuter sans confirmation."""
+        discord_id = acteur.get("discord_id")
+        if not discord_id:
+            return None
+        try:
+            discord_id_int = int(discord_id)
+        except (TypeError, ValueError):
+            return None
+
+        code = f"{secrets.randbelow(1000000):06d}"
+        token = secrets.token_urlsafe(16)
+
+        async def _envoyer():
+            utilisateur = bot.get_user(discord_id_int) or await bot.fetch_user(discord_id_int)
+            await utilisateur.send(
+                "🔐 **Confirmation requise — Site Valerius**\n"
+                f"{description}\n"
+                f"Code de confirmation : `{code}`\n"
+                "⚠️ Valable 5 minutes. Si tu n'es pas à l'origine de cette action, "
+                "ignore ce message et préviens un propriétaire."
+            )
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(_envoyer(), bot.loop)
+            future.result(timeout=10)
+        except Exception:
+            return None
+
+        for tok in [t for t, info in CONFIRMATIONS_EN_ATTENTE.items() if info["expire"] < datetime.now()]:
+            del CONFIRMATIONS_EN_ATTENTE[tok]
+
+        CONFIRMATIONS_EN_ATTENTE[token] = {
+            "code": code,
+            "login_acteur": connecte(),
+            "expire": datetime.now() + DUREE_VALIDITE_CONFIRMATION,
+            "description": description,
+            "donnees_action": donnees_action,
+        }
+        return token
 
     @app.route("/admin/comptes", methods=["GET", "POST"])
-    @role_required("admin")
+    @role_required("instructeur")
     def admin_comptes():
         message = None
         erreur = None
         mot_de_passe_genere = None
+        confirmation_en_attente = None
         acteur = compte_connecte()
         acteur_role = acteur.get("role")
         # Seul un Propriétaire a le pouvoir total : attribuer n'importe quel
-        # rôle (y compris Propriétaire/Super Modo) et choisir n'importe quel
-        # serveur. Un Super Modo, lui, reste cantonné à son propre serveur,
-        # exactement comme un admin.
+        # rôle (y compris Propriétaire) et choisir n'importe quel serveur.
+        # Un instructeur reste cantonné à son propre serveur, et ne peut
+        # attribuer que des rôles strictement inférieurs au sien.
         acteur_super = acteur_role == "proprietaire"
 
         def peut_gerer(role_cible):
@@ -947,13 +1513,51 @@ def configurer_site(app, bot, deps):
         def peut_attribuer(role_demande):
             return acteur_super or niveau_role(role_demande) < niveau_role(acteur_role)
 
+        def _executer_suppression(login_cible):
+            """Exécute réellement la suppression, après confirmation MP."""
+            comptes_locaux = charger_comptes()
+            if login_cible in comptes_locaux:
+                del comptes_locaux[login_cible]
+                sauvegarder_comptes(comptes_locaux)
+                deps["sauvegarder_log_disque"](f"🗑️ Compte « {login_cible} » supprimé (confirmé par MP) par {connecte()}.")
+
+        def _executer_modification(donnees):
+            """Exécute réellement la modification (dont le changement de
+            rôle), après confirmation MP. Reprend exactement la logique de
+            la branche "modifier" d'origine."""
+            comptes_locaux = charger_comptes()
+            login_cible = donnees["login"]
+            cible = comptes_locaux.get(login_cible)
+            if not cible:
+                return
+            role_avant = cible.get("role")
+            nouveau_guild = donnees["nouveau_guild"]
+            if not donnees["acteur_super"]:
+                nouveau_guild = donnees["acteur_guild"]
+            cible["role"] = donnees["nouveau_role"]
+            cible["guild_id"] = nouveau_guild or None
+            cible["discord_id"] = donnees["nouveau_discord_id"] or None
+            if donnees["acteur_super"] and donnees["nouveau_mdp"]:
+                cible["password_hash"] = generate_password_hash(donnees["nouveau_mdp"])
+                cible["must_change_password"] = False
+            if donnees["acteur_super"] and donnees["nouveau_login"] and donnees["nouveau_login"] != login_cible:
+                del comptes_locaux[login_cible]
+                comptes_locaux[donnees["nouveau_login"]] = cible
+                login_cible = donnees["nouveau_login"]
+            sauvegarder_comptes(comptes_locaux)
+            deps["sauvegarder_log_disque"](
+                f"🛡️ Rôle de « {login_cible} » changé : {ROLE_LABELS.get(role_avant, role_avant)} → "
+                f"{ROLE_LABELS.get(donnees['nouveau_role'], donnees['nouveau_role'])} (confirmé par MP) par {connecte()}."
+            )
+            return login_cible
+
         if request.method == "POST":
             action = request.form.get("action")
             comptes = charger_comptes()
 
             if action == "creer":
                 login = request.form.get("login", "").strip()
-                role_demande = request.form.get("role", "recrue")
+                role_demande = request.form.get("role", "malgache")
                 discord_id = request.form.get("discord_id", "").strip() or None
                 guild_id = request.form.get("guild_id", "").strip() or None
                 if not acteur_super:
@@ -977,6 +1581,8 @@ def configurer_site(app, bot, deps):
                     message = f"Compte « {login} » créé."
 
             elif action == "supprimer":
+                # Action sensible : ne s'exécute pas immédiatement, un code
+                # de confirmation est d'abord envoyé par MP Discord à l'acteur.
                 login = request.form.get("login")
                 cible = comptes.get(login)
                 if login == COMPTE_PROPRIETAIRE_LOGIN:
@@ -986,15 +1592,25 @@ def configurer_site(app, bot, deps):
                 elif not peut_gerer(cible.get("role")):
                     erreur = "Tu n'as pas l'autorité pour supprimer ce compte."
                 else:
-                    del comptes[login]
-                    sauvegarder_comptes(comptes)
-                    message = "Compte supprimé."
+                    token = _envoyer_code_confirmation(
+                        acteur, f"Confirmer la suppression du compte « {login} ».",
+                        {"type": "supprimer", "login": login}
+                    )
+                    if not token:
+                        erreur = ("Action sensible : la suppression d'un compte nécessite une confirmation "
+                                  "par MP Discord, mais ton propre compte n'a pas d'ID Discord relié pour la recevoir. "
+                                  "Demande à un Propriétaire de l'ajouter dans « Comptes ».")
+                    else:
+                        confirmation_en_attente = {"token": token, "description": f"Suppression du compte « {login} »"}
+                        message = "Un code de confirmation vient d'être envoyé par MP Discord. Entre-le ci-dessous pour valider l'action."
 
             elif action == "reinitialiser":
                 login = request.form.get("login")
                 cible = comptes.get(login)
                 if not cible:
                     erreur = "Compte introuvable."
+                elif login == COMPTE_PROPRIETAIRE_LOGIN and connecte() != COMPTE_PROPRIETAIRE_LOGIN:
+                    erreur = f"Seul le compte {COMPTE_PROPRIETAIRE_LOGIN} peut réinitialiser son propre mot de passe."
                 elif not peut_gerer(cible.get("role")):
                     erreur = "Tu n'as pas l'autorité pour réinitialiser ce compte."
                 else:
@@ -1009,10 +1625,14 @@ def configurer_site(app, bot, deps):
                 nouveau_role = request.form.get("role", "")
                 nouveau_guild = request.form.get("guild_id", "").strip()
                 nouveau_discord_id = request.form.get("discord_id", "").strip()
+                nouveau_login = request.form.get("nouveau_login", "").strip()
+                nouveau_mdp = request.form.get("nouveau_mdp", "")
                 cible = comptes.get(login)
                 if not cible:
                     erreur = "Compte introuvable."
-                elif login == connecte():
+                elif login == COMPTE_PROPRIETAIRE_LOGIN and connecte() != COMPTE_PROPRIETAIRE_LOGIN:
+                    erreur = f"Seul le compte {COMPTE_PROPRIETAIRE_LOGIN} peut modifier ses propres informations."
+                elif login == connecte() and login != COMPTE_PROPRIETAIRE_LOGIN:
                     erreur = "Tu ne peux pas modifier ton propre compte depuis cette page."
                 elif not peut_gerer(cible.get("role")):
                     erreur = "Tu n'as pas l'autorité pour modifier ce compte."
@@ -1020,14 +1640,74 @@ def configurer_site(app, bot, deps):
                     erreur = "Tu ne peux pas attribuer ce rôle."
                 elif login == COMPTE_PROPRIETAIRE_LOGIN and nouveau_role != "proprietaire":
                     erreur = "Le compte propriétaire historique doit toujours rester Propriétaire."
+                elif acteur_super and nouveau_login and nouveau_login != login and login == COMPTE_PROPRIETAIRE_LOGIN:
+                    erreur = "Impossible de renommer le compte propriétaire historique."
+                elif acteur_super and nouveau_login and nouveau_login != login and nouveau_login in comptes:
+                    erreur = "Cet identifiant est déjà pris."
+                elif acteur_super and nouveau_mdp and len(nouveau_mdp) < 6:
+                    erreur = "Le nouveau mot de passe doit faire au moins 6 caractères."
+                elif nouveau_role != cible.get("role"):
+                    # Changement de rôle : action sensible, confirmation par
+                    # MP Discord requise avant application (les autres champs
+                    # modifiés dans la même soumission sont appliqués en même
+                    # temps, une fois le code confirmé).
+                    donnees_action = {
+                        "type": "modifier", "login": login, "nouveau_role": nouveau_role,
+                        "nouveau_guild": nouveau_guild, "nouveau_discord_id": nouveau_discord_id,
+                        "nouveau_login": nouveau_login, "nouveau_mdp": nouveau_mdp,
+                        "acteur_super": acteur_super, "acteur_guild": acteur.get("guild_id"),
+                    }
+                    token = _envoyer_code_confirmation(
+                        acteur,
+                        f"Confirmer le changement de rôle de « {login} » : "
+                        f"{ROLE_LABELS.get(cible.get('role'))} → {ROLE_LABELS.get(nouveau_role)}.",
+                        donnees_action
+                    )
+                    if not token:
+                        erreur = ("Action sensible : un changement de rôle nécessite une confirmation "
+                                  "par MP Discord, mais ton propre compte n'a pas d'ID Discord relié pour la recevoir. "
+                                  "Demande à un Propriétaire de l'ajouter dans « Comptes ».")
+                    else:
+                        confirmation_en_attente = {"token": token, "description": f"Changement de rôle de « {login} »"}
+                        message = "Un code de confirmation vient d'être envoyé par MP Discord. Entre-le ci-dessous pour valider l'action."
                 else:
                     if not acteur_super:
                         nouveau_guild = acteur.get("guild_id")
                     cible["role"] = nouveau_role
                     cible["guild_id"] = nouveau_guild or None
                     cible["discord_id"] = nouveau_discord_id or None
+                    if acteur_super and nouveau_mdp:
+                        cible["password_hash"] = generate_password_hash(nouveau_mdp)
+                        cible["must_change_password"] = False
+                    if acteur_super and nouveau_login and nouveau_login != login:
+                        del comptes[login]
+                        comptes[nouveau_login] = cible
+                        login = nouveau_login
                     sauvegarder_comptes(comptes)
                     message = f"Compte « {login} » mis à jour."
+
+            elif action == "confirmer":
+                # Validation du code de confirmation reçu par MP Discord
+                # pour une suppression de compte ou un changement de rôle.
+                token = request.form.get("token", "")
+                code_saisi = request.form.get("code", "").strip()
+                info = CONFIRMATIONS_EN_ATTENTE.get(token)
+                if not info or info["login_acteur"] != connecte():
+                    erreur = "Confirmation introuvable ou déjà utilisée. Relance l'action."
+                elif datetime.now() > info["expire"]:
+                    del CONFIRMATIONS_EN_ATTENTE[token]
+                    erreur = "Le code de confirmation a expiré. Relance l'action."
+                elif code_saisi != info["code"]:
+                    erreur = "Code incorrect."
+                else:
+                    donnees = info["donnees_action"]
+                    if donnees["type"] == "supprimer":
+                        _executer_suppression(donnees["login"])
+                        message = f"Compte « {donnees['login']} » supprimé."
+                    elif donnees["type"] == "modifier":
+                        login_final = _executer_modification(donnees)
+                        message = f"Compte « {login_final or donnees['login']} » mis à jour."
+                    del CONFIRMATIONS_EN_ATTENTE[token]
 
         comptes = charger_comptes()
         if not acteur_super:
@@ -1047,6 +1727,19 @@ def configurer_site(app, bot, deps):
         {% if message %}<div class="flash ok">{{ message }}</div>{% endif %}
         {% if erreur %}<div class="flash erreur">{{ erreur }}</div>{% endif %}
         {% if mot_de_passe %}<div class="flash ok">Mot de passe temporaire (note-le, il ne sera plus jamais affiché) : <strong>{{ mot_de_passe }}</strong></div>{% endif %}
+
+        {% if confirmation_en_attente %}
+        <div class="card">
+          <h2 style="margin-top:0">🔐 Confirmation requise</h2>
+          <p class="muted">{{ confirmation_en_attente.description }} — un code à 6 chiffres vient d'être envoyé par MP Discord, valable 5 minutes.</p>
+          <form method="post" class="row">
+            <input type="hidden" name="action" value="confirmer">
+            <input type="hidden" name="token" value="{{ confirmation_en_attente.token }}">
+            <input name="code" placeholder="Code à 6 chiffres" maxlength="6" required style="flex:1;min-width:160px">
+            <button type="submit">Confirmer l'action</button>
+          </form>
+        </div>
+        {% endif %}
 
         <div class="card">
           <h2 style="margin-top:0">Créer un compte</h2>
@@ -1074,6 +1767,7 @@ def configurer_site(app, bot, deps):
           <p class="muted">Le mot de passe temporaire s'affiche une seule fois après la création — il devra être changé à la première connexion.</p>
         </div>
 
+        {% if acteur_super %}<p class="muted">En tant que Propriétaire, tu peux tout modifier sur un compte (identifiant, mot de passe, rôle, ID Discord, serveur) directement depuis la colonne « Modifier ». Laisse un champ vide pour ne pas le changer.</p>{% endif %}
         <table>
           <tr><th>Identifiant</th><th>Rôle</th><th>Discord ID</th><th>Serveur</th><th>Modifier</th><th>Actions</th></tr>
           {% for login, c, nom_serveur in lignes_comptes %}
@@ -1083,7 +1777,7 @@ def configurer_site(app, bot, deps):
             <td>{{ c.discord_id or '—' }}</td>
             <td>{{ nom_serveur or '—' }}</td>
             <td>
-              {% if login != connecte_login and peut_gerer(c.role) %}
+              {% if (login == proprietaire and connecte_login == proprietaire) or (login != connecte_login and login != proprietaire and peut_gerer(c.role)) %}
               <form method="post" class="row inline">
                 <input type="hidden" name="action" value="modifier">
                 <input type="hidden" name="login" value="{{ login }}">
@@ -1094,6 +1788,8 @@ def configurer_site(app, bot, deps):
                 </select>
                 <input name="discord_id" value="{{ c.discord_id or '' }}" placeholder="ID Discord" style="width:130px">
                 {% if acteur_super %}
+                <input name="nouveau_login" placeholder="Nouvel identifiant" style="width:140px">
+                <input name="nouveau_mdp" placeholder="Nouveau mot de passe" style="width:150px">
                 <select name="guild_id">
                   <option value="">— Aucun —</option>
                   {% for g in guilds %}
@@ -1108,19 +1804,19 @@ def configurer_site(app, bot, deps):
               {% endif %}
             </td>
             <td class="row">
-              {% if peut_gerer(c.role) %}
+              {% if (login == proprietaire and connecte_login == proprietaire) or (login != proprietaire and peut_gerer(c.role)) %}
               <form method="post" class="inline">
                 <input type="hidden" name="action" value="reinitialiser">
                 <input type="hidden" name="login" value="{{ login }}">
                 <button class="secondary" type="submit">Réinit. mdp</button>
               </form>
-              {% if login != proprietaire %}
+              {% endif %}
+              {% if login != proprietaire and peut_gerer(c.role) %}
               <form method="post" class="inline" onsubmit="return confirm('Supprimer ce compte ?')">
                 <input type="hidden" name="action" value="supprimer">
                 <input type="hidden" name="login" value="{{ login }}">
                 <button class="danger" type="submit">Suppr.</button>
               </form>
-              {% endif %}
               {% endif %}
             </td>
           </tr>
@@ -1130,7 +1826,7 @@ def configurer_site(app, bot, deps):
              proprietaire=COMPTE_PROPRIETAIRE_LOGIN, guilds=guilds, roles_attribuables=roles_attribuables,
              role_labels=ROLE_LABELS, acteur_super=acteur_super, acteur_guild=acteur.get("guild_id"),
              nom_serveur_acteur=noms_guildes.get(str(acteur.get("guild_id"))), connecte_login=connecte(),
-             peut_gerer=peut_gerer)
+             peut_gerer=peut_gerer, confirmation_en_attente=confirmation_en_attente)
         return page_html("Comptes", corps, connecte(), acteur_role)
 
     # ---------- Admin : sauvegardes (proprietaire uniquement — accès total) ----------
@@ -1278,10 +1974,12 @@ def configurer_site(app, bot, deps):
             elif action == "maintenance_on":
                 deps["definir_maintenance"](True)
                 deps["sauvegarder_log_disque"](f"🛠️ Mode maintenance ACTIVÉ depuis le site par {connecte()}.")
+                annoncer_maintenance(True)
                 message = "Mode maintenance activé : le bot ne répond plus qu'au Propriétaire."
             elif action == "maintenance_off":
                 deps["definir_maintenance"](False)
                 deps["sauvegarder_log_disque"](f"✅ Mode maintenance DÉSACTIVÉ depuis le site par {connecte()}.")
+                annoncer_maintenance(False)
                 message = "Mode maintenance désactivé : le bot répond de nouveau normalement."
 
         code_actuel = deps["charger_code_verrou"]()
@@ -1434,7 +2132,7 @@ def configurer_site(app, bot, deps):
                         membre = g.get_member(int(joueur_id)) if joueur_id.isdigit() else None
                         resultats.append({
                             "guild": g, "profil": profil,
-                            "nom": membre.display_name if membre else joueur_id
+                            "nom": membre.display_name if membre else None
                         })
 
         corps = render_template_string("""
@@ -1452,7 +2150,12 @@ def configurer_site(app, bot, deps):
         {% for r in resultats %}
         <div class="card row" style="justify-content:space-between;">
           <div>
-            <strong>{{ r.nom }}</strong> — {{ r.guild.name }}
+            {% if r.nom %}
+            <strong style="font-size:15px;">{{ r.nom }}</strong><div class="muted" style="font-size:11px;">{{ joueur_id }}</div>
+            {% else %}
+            <strong>{{ joueur_id }}</strong>
+            {% endif %}
+            — {{ r.guild.name }}
             <div class="muted">{{ r.profil.total_reussies }} réussie(s) — {{ r.profil.total_echouees }} échouée(s)</div>
           </div>
           <a class="btnlink" href="/admin/profils/{{ r.guild.id }}/{{ joueur_id }}">Voir l'historique</a>
@@ -1461,7 +2164,7 @@ def configurer_site(app, bot, deps):
         """, resultats=resultats, joueur_id=joueur_id)
         return page_html("Rechercher un joueur", corps, connecte(), "proprietaire")
 
-    # ---------- Utilisateur (recrue/membre) : son profil uniquement ----------
+    # ---------- Utilisateur (malgache) : son profil uniquement ----------
 
     @app.route("/mon-profil")
     @login_required
@@ -1475,6 +2178,7 @@ def configurer_site(app, bot, deps):
         if discord_id and guild_id:
             profils = deps["charger_profils"](int(guild_id))
             profil = profils.get(str(discord_id))
+        historique_connexions = compte.get("historique_connexions", [])
         corps = render_template_string("""
         <h1>Mon profil</h1>
         {% if not profil %}
@@ -1497,5 +2201,50 @@ def configurer_site(app, bot, deps):
             {% endfor %}
           </table>
         {% endif %}
-        """, profil=profil)
+
+        <h2>Historique des connexions</h2>
+        <div class="card">
+          <p class="muted">Repère ici toute connexion suspecte à ton compte. Si tu ne reconnais pas une adresse, change ton mot de passe immédiatement.</p>
+          {% if not historique_connexions %}
+          <p class="muted">Aucune connexion précédente enregistrée.</p>
+          {% else %}
+          <table>
+            <tr><th>Date</th><th>Adresse IP</th></tr>
+            {% for h in historique_connexions %}
+            <tr><td>{{ h.date }}</td><td>{{ h.ip }}</td></tr>
+            {% endfor %}
+          </table>
+          {% endif %}
+        </div>
+        """, profil=profil, historique_connexions=historique_connexions)
         return page_html("Mon profil", corps, connecte(), compte.get("role"))
+
+    @app.route("/mon-catalogue")
+    @login_required
+    def mon_catalogue():
+        compte = compte_connecte()
+        if niveau_role(compte.get("role")) >= niveau_role("instructeur"):
+            return redirect(url_for("admin_serveurs"))
+        guild_id = compte.get("guild_id")
+        structure = deps["charger_missions_fichier"](int(guild_id)) if guild_id else None
+        corps = render_template_string("""
+        <h1>Catalogue des missions</h1>
+        {% if not guild_id %}
+          <div class="card">Ton compte n'est relié à aucun serveur pour l'instant. Demande à un instructeur de vérifier ton profil.</div>
+        {% else %}
+          {% for cat, missions in structure.items() %}
+          <h2>{{ cat|capitalize }} ({{ missions|length }})</h2>
+          <div class="card">
+            {% if not missions %}<p class="muted">Aucune mission disponible.</p>{% endif %}
+            {% if missions %}
+            <table>
+            {% for m in missions %}
+              <tr><td>{{ loop.index }}</td><td>{{ m.texte }}</td><td class="muted">Délai : {{ m.delai }}</td></tr>
+            {% endfor %}
+            </table>
+            {% endif %}
+          </div>
+          {% endfor %}
+        {% endif %}
+        """, structure=structure, guild_id=guild_id)
+        return page_html("Catalogue", corps, connecte(), compte.get("role"))
