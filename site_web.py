@@ -1363,13 +1363,17 @@ def configurer_site(app, bot, deps):
         if not guild_autorise(compte, guild_id):
             abort(403)
         missions_actives = deps["missions_actives"]
-        verrou_missions = deps.get("verrou_missions")
         message = None
         erreur = None
+        g = discord.utils.get(bot.guilds, id=guild_id)
+
         if request.method == "POST":
             joueur_id = int(request.form.get("joueur_id"))
             action = request.form.get("action", "statut")
             if guild_id in missions_actives and joueur_id in missions_actives[guild_id]:
+                m_info = missions_actives[guild_id][joueur_id]
+                channel = bot.get_channel(m_info["channel_id"])
+
                 if action == "temps":
                     duree_texte = request.form.get("duree", "").strip()
                     retirer = request.form.get("sens") == "retirer"
@@ -1377,7 +1381,6 @@ def configurer_site(app, bot, deps):
                         erreur = "Indique une durée (ex : 2h, 1 jour)."
                     else:
                         delta = deps["extraire_duree"](duree_texte)
-                        m_info = missions_actives[guild_id][joueur_id]
                         if retirer:
                             m_info["date_fin"] -= delta
                             m_info["duree_totale"] -= delta
@@ -1386,30 +1389,45 @@ def configurer_site(app, bot, deps):
                             m_info["duree_totale"] += delta
                         deps["sauvegarder_log_disque"](f"⏱️ Temps {'retiré' if retirer else 'ajouté'} ({duree_texte}) sur la mission du joueur {joueur_id} depuis le site par {connecte()}.")
                         message = f"{'Retiré' if retirer else 'Ajouté'} {duree_texte} avec succès."
+
+                        # Prévient le ticket + le salon de validation qu'un
+                        # instructeur a changé le temps depuis le site web.
+                        timestamp_fin = int(m_info["date_fin"].timestamp())
+                        texte_notif = (
+                            f"⏱️ **Temps {'retiré' if retirer else 'ajouté'} par un instructeur depuis le site web** : {duree_texte}.\n"
+                            f"Nouvelle échéance : <t:{timestamp_fin}:R> (<t:{timestamp_fin}:f>)."
+                        )
+                        if channel:
+                            try:
+                                future = asyncio.run_coroutine_threadsafe(channel.send(texte_notif), bot.loop)
+                                future.result(timeout=10)
+                            except Exception:
+                                pass
+                        if g:
+                            try:
+                                future = asyncio.run_coroutine_threadsafe(
+                                    deps["envoyer_double_notification"](g, "", f"⏱️ {connecte()} a {'retiré' if retirer else 'ajouté'} {duree_texte} sur la mission de <@{joueur_id}> depuis le site web."),
+                                    bot.loop,
+                                )
+                                future.result(timeout=10)
+                            except Exception:
+                                pass
                 else:
                     statut = request.form.get("statut")
-                    m_info = missions_actives[guild_id][joueur_id]
-                    profils = deps["charger_profils"](guild_id)
-                    deps["initialiser_profil"](joueur_id, profils)
-                    duree_secondes = (datetime.now() - m_info["date_debut"]).total_seconds()
-                    if statut == "succes":
-                        profils[str(joueur_id)]["total_reussies"] += 1
-                        deps["ajouter_historique"](joueur_id, profils, m_info["texte"], "Succès", m_info["cat"], duree_secondes)
-                        message = "Mission marquée comme réussie."
+                    if not channel:
+                        erreur = "Salon du ticket introuvable (peut-être déjà supprimé) : action annulée."
                     else:
-                        profils[str(joueur_id)]["total_echouees"] += 1
-                        deps["ajouter_historique"](joueur_id, profils, m_info["texte"], "Échec", m_info["cat"], duree_secondes)
-                        message = "Mission marquée comme échouée."
-                    deps["sauvegarder_profils"](guild_id, profils)
-                    print(f"[SITE_WEB] Suppression manuelle : guild={guild_id} joueur={joueur_id} statut={statut} par {connecte()}.")
-                    if verrou_missions:
-                        with verrou_missions:
-                            if guild_id in missions_actives and joueur_id in missions_actives[guild_id]:
-                                del missions_actives[guild_id][joueur_id]
-                    elif joueur_id in missions_actives[guild_id]:
-                        del missions_actives[guild_id][joueur_id]
-
-        g = discord.utils.get(bot.guilds, id=guild_id)
+                        try:
+                            if statut == "succes":
+                                future = asyncio.run_coroutine_threadsafe(deps["action_accepter_mission"](joueur_id, channel), bot.loop)
+                                message = "Mission marquée comme réussie."
+                            else:
+                                future = asyncio.run_coroutine_threadsafe(deps["action_refuser_mission"](joueur_id, channel), bot.loop)
+                                message = "Mission marquée comme échouée."
+                            future.result(timeout=10)
+                            deps["sauvegarder_log_disque"](f"⚖️ Mission du joueur {joueur_id} marquée '{statut}' depuis le site par {connecte()}.")
+                        except Exception as e:
+                            erreur = f"Erreur lors de la notification Discord : {e}"
         actives = [
             _serialiser_mission_active(g, joueur_id, m)
             for joueur_id, m in missions_actives.get(guild_id, {}).items()
@@ -1430,7 +1448,7 @@ def configurer_site(app, bot, deps):
         </div>
         {% if message %}<div class="flash ok">{{ message }}</div>{% endif %}
         {% if erreur %}<div class="flash erreur">{{ erreur }}</div>{% endif %}
-        <p class="muted">⚠️ Les actions ci-dessous mettent à jour les fichiers du bot mais n'envoient PAS de message dans Discord. Pour un suivi avec notifications, utilise les boutons du ticket ou les commandes slash. La liste et les chronos se mettent à jour tout seuls, inutile de recharger la page.</p>
+        <p class="muted">ℹ️ Les actions ci-dessous mettent à jour les fichiers du bot ET envoient un message dans le ticket Discord du joueur (ainsi que dans le salon de validation). La liste et les chronos se mettent à jour tout seuls, inutile de recharger la page.</p>
 
         <div id="missions-container">
         {% for m in actives %}

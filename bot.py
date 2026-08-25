@@ -143,6 +143,32 @@ def choisir_mission_sans_repetition(guild_id, joueur_id, missions_liste, delai=D
     fraiches = [m for m in missions_liste if not mission_recemment_donnee(guild_id, joueur_id, m["texte"], delai)]
     return random.choice(fraiches) if fraiches else random.choice(missions_liste)
 
+# ================= MISSION À REFAIRE (échec / abandon) =================
+# Quand une mission échoue ou est abandonnée, on la mémorise ici pour ce
+# joueur/serveur. Tant qu'elle n'est pas réussie, la prochaine ouverture de
+# ticket lui réattribue automatiquement CETTE mission (peu importe le
+# bouton de catégorie cliqué) au lieu d'un tirage aléatoire.
+
+def definir_mission_a_refaire(guild_id, joueur_id, texte, delai_texte, cat):
+    profils = charger_profils(guild_id)
+    initialiser_profil(joueur_id, profils)
+    profils[str(joueur_id)]["mission_a_refaire"] = {"texte": texte, "delai": delai_texte, "cat": cat}
+    sauvegarder_profils(guild_id, profils)
+
+def obtenir_mission_a_refaire(guild_id, joueur_id):
+    profils = charger_profils(guild_id)
+    profil = profils.get(str(joueur_id))
+    if not profil:
+        return None
+    return profil.get("mission_a_refaire")
+
+def effacer_mission_a_refaire(guild_id, joueur_id):
+    profils = charger_profils(guild_id)
+    profil = profils.get(str(joueur_id))
+    if profil and "mission_a_refaire" in profil:
+        del profil["mission_a_refaire"]
+        sauvegarder_profils(guild_id, profils)
+
 def extraire_duree(delai_texte):
     """Parse une durée à partir d'un texte libre.
     Accepte aussi bien les formats compacts ("2h", "3j", "45min")
@@ -696,6 +722,9 @@ async def action_accepter_mission(joueur_id, channel):
         profils[str(joueur_id)]["total_reussies"] += 1
         duree_secondes = (datetime.now() - m_info["date_debut"]).total_seconds()
         ajouter_historique(joueur_id, profils, m_info["texte"], "Succès", m_info["cat"], duree_secondes)
+        # Mission enfin réussie : on efface le "à refaire" s'il y en avait un.
+        if "mission_a_refaire" in profils.get(str(joueur_id), {}):
+            del profils[str(joueur_id)]["mission_a_refaire"]
         sauvegarder_profils(g_id, profils)
         del missions_actives[g_id][joueur_id]
         
@@ -716,6 +745,9 @@ async def action_refuser_mission(joueur_id, channel):
         profils[str(joueur_id)]["total_echouees"] += 1
         duree_secondes = (datetime.now() - m_info["date_debut"]).total_seconds()
         ajouter_historique(joueur_id, profils, m_info["texte"], "Échec", m_info["cat"], duree_secondes)
+        # Mission échouée/abandonnée/refusée : on la mémorise pour que le
+        # joueur retombe automatiquement dessus à sa prochaine tentative.
+        profils[str(joueur_id)]["mission_a_refaire"] = {"texte": m_info["texte"], "delai": m_info.get("delai_texte", ""), "cat": m_info["cat"]}
         sauvegarder_profils(g_id, profils)
         del missions_actives[g_id][joueur_id]
         
@@ -809,6 +841,8 @@ async def verifier_temps_missions():
                     profils[str(joueur_id)]["total_echouees"] += 1
                     duree_secondes = (maintenant - date_debut).total_seconds()
                     ajouter_historique(joueur_id, profils, m_info["texte"], "Échec", m_info["cat"], duree_secondes)
+                    # Mission échouée par dépassement du délai : à refaire.
+                    profils[str(joueur_id)]["mission_a_refaire"] = {"texte": m_info["texte"], "delai": m_info.get("delai_texte", ""), "cat": m_info["cat"]}
                     sauvegarder_profils(guild_id, profils)
 
                     role_instructeur = discord.utils.get(guild.roles, name="[ 🎴[Instruction] ]")
@@ -920,12 +954,22 @@ class VueChoixDifficulte(VueVerrouillable):
             await interaction.response.send_message("Vous avez déjà une mission active sur ce serveur !", ephemeral=True)
             return
 
-        missions_dispo = charger_missions_fichier(guild_id)
-        if not missions_dispo[cat]:
-            await interaction.response.send_message(f"❌ Plus de mission disponible dans la catégorie `{cat.upper()}` sur ce serveur.", ephemeral=True)
-            return
+        # Si ce joueur a une mission échouée/abandonnée en attente, il doit
+        # d'abord la refaire : on la lui redonne telle quelle, peu importe
+        # le bouton de catégorie cliqué, au lieu d'un tirage aléatoire.
+        mission_a_refaire = obtenir_mission_a_refaire(guild_id, self.joueur_id)
+        rappel_mission = False
+        if mission_a_refaire:
+            mission_choisie = {"texte": mission_a_refaire["texte"], "delai": mission_a_refaire.get("delai", "")}
+            cat = mission_a_refaire.get("cat", cat)
+            rappel_mission = True
+        else:
+            missions_dispo = charger_missions_fichier(guild_id)
+            if not missions_dispo[cat]:
+                await interaction.response.send_message(f"❌ Plus de mission disponible dans la catégorie `{cat.upper()}` sur ce serveur.", ephemeral=True)
+                return
+            mission_choisie = choisir_mission_sans_repetition(guild_id, self.joueur_id, missions_dispo[cat])
 
-        mission_choisie = choisir_mission_sans_repetition(guild_id, self.joueur_id, missions_dispo[cat])
         duree = extraire_duree(mission_choisie["delai"])
         date_fin = datetime.now() + duree
         timestamp_discord = int(date_fin.timestamp())
@@ -940,7 +984,10 @@ class VueChoixDifficulte(VueVerrouillable):
             child.disabled = True
 
         emoji_cat = {"commune": "🟢", "moyenne": "🔵", "difficile": "🟠", "royal": "🔴"}.get(cat, "📜")
-        embed_mission = discord.Embed(title="📜 DECRET ATTRIBUÉ ET CHRONO LANCÉ", color=discord.Color.gold())
+        titre_embed = "🔁 MISSION PRÉCÉDENTE À TERMINER" if rappel_mission else "📜 DECRET ATTRIBUÉ ET CHRONO LANCÉ"
+        embed_mission = discord.Embed(title=titre_embed, color=discord.Color.gold())
+        if rappel_mission:
+            embed_mission.description = "⚠️ Ta mission précédente a échoué ou a été abandonnée. Tu dois la refaire avant de pouvoir en obtenir une nouvelle."
         embed_mission.add_field(name="🎯 Objectif", value=f"*{mission_choisie['texte']}*", inline=False)
         embed_mission.add_field(name="🏷️ Catégorie", value=f"{emoji_cat} {cat.capitalize()}", inline=True)
         embed_mission.add_field(name="⏳ Temps restant réel", value=f"<t:{timestamp_discord}:R> (soit le <t:{timestamp_discord}:f>)", inline=False)
@@ -2351,6 +2398,10 @@ site_web.configurer_site(app, bot, {
     "definir_maintenance": definir_maintenance,
     "salon_annonce_maintenance_id": SALON_ANNONCE_MAINTENANCE_ID,
     "extraire_duree": extraire_duree,
+    "action_accepter_mission": action_accepter_mission,
+    "action_refuser_mission": action_refuser_mission,
+    "envoyer_double_notification": envoyer_double_notification,
+    "formater_duree": formater_duree,
 })
 
 keep_alive()
