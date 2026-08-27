@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Site web d'administration de Valerius.
+Site web d'administration : portail unique pour Valerius (missions) et
+Osiris (blâmes/discipline). Un même compte donne accès aux deux zones.
 Tourne dans le MÊME processus Flask que le "keep_alive" du bot (bot.py) :
 même serveur Render, un seul déploiement.
 
@@ -585,18 +586,13 @@ def page_html(titre, corps, connecte=None, role=None):
         niveau = niveau_role(role)
         liens = []
         if niveau >= niveau_role("instructeur"):
-            liens.append('<a href="/admin/serveurs">Serveurs</a>')
-            liens.append('<a href="/admin/comptes">Comptes</a>')
-        if niveau >= niveau_role("proprietaire"):
-            liens.append('<a href="/admin/dashboard">Tableau de bord</a>')
-            liens.append('<a href="/admin/logs">Logs</a>')
-            liens.append('<a href="/admin/securite">Sécurité</a>')
-            liens.append('<a href="/admin/message">Message</a>')
-            liens.append('<a href="/admin/recherche-joueur">Rechercher un joueur</a>')
-            liens.append('<a href="/admin/backup">Sauvegardes</a>')
+            liens.append('<a href="/admin/serveurs">⚖️ Valerius</a>')
+            liens.append('<a href="/admin/serveurs-osiris">🏺 Osiris</a>')
+            liens.append('<a href="/admin">🛡️ Administration</a>')
         if niveau < niveau_role("instructeur"):
             liens.append('<a href="/mon-profil">Mon profil</a>')
             liens.append('<a href="/mon-catalogue">Catalogue</a>')
+            liens.append('<a href="/mon-casier">Mon casier</a>')
         badge_icone = "👑 " if role == "proprietaire" else ""
         badge = f'<span class="badge {role}">{badge_icone}{ROLE_LABELS.get(role, role)}</span>' if role else ""
         nav_liens = "".join(liens) + f'<span class="muted">{connecte}</span>{badge}<a href="/deconnexion">Déconnexion</a>'
@@ -605,7 +601,7 @@ def page_html(titre, corps, connecte=None, role=None):
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{titre} — Valerius</title>
+<title>{titre} — Madagascar</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -614,7 +610,7 @@ def page_html(titre, corps, connecte=None, role=None):
 </head>
 <body>
 <div id="grille-curseur"></div>
-<nav><a href="/" class="retour-pays" title="Retour au portail Madagascar"><img class="drapeau-nav" src="/drapeau.png" alt="Drapeau"> Madagascar</a><span class="separateur-nav">›</span><span class="brand">⚖️ VALERIUS</span>{nav_liens}</nav>
+<nav><a href="/" class="retour-pays" title="Retour au portail Madagascar"><img class="drapeau-nav" src="/drapeau.png" alt="Drapeau"> Madagascar</a><span class="separateur-nav">›</span><span class="brand">🛡️ ADMINISTRATION</span>{nav_liens}</nav>
 <main>
 {corps}
 </main>
@@ -637,12 +633,12 @@ ZONES_PAYS = [
         "disponible": True,
     },
     {
-        "id": "zone-2",
-        "nom": "???",
-        "icone": "🔒",
-        "description": "Zone en préparation.",
-        "url": None,
-        "disponible": False,
+        "id": "osiris",
+        "nom": "Osiris",
+        "icone": "🏺",
+        "description": "Système disciplinaire : blâmes, avertissements et procès royaux.",
+        "url": "/osiris",
+        "disponible": True,
     },
     {
         "id": "zone-3",
@@ -775,8 +771,23 @@ def _carte_zone_html(zone):
 
 def page_accueil_pays(connecte=None, role=None):
     """Portail du pays : réservé aux comptes connectés (voir @login_required
-    sur la route "/"). Affiche les zones auxquelles le compte peut accéder."""
-    cartes = "".join(_carte_zone_html(z) for z in ZONES_PAYS)
+    sur la route "/"). Affiche les zones auxquelles le compte peut accéder.
+    Une 4e carte "Administration" apparaît uniquement pour les comptes
+    instructeur et plus : elle regroupe absolument tous les outils de
+    gestion du site (comptes, sauvegardes, sécurité, logs...), qui ne sont
+    plus dispersés ailleurs (ni dans Valerius, ni dans Osiris, ni dans la
+    nav des autres pages)."""
+    zones = list(ZONES_PAYS)
+    if niveau_role(role) >= niveau_role("instructeur"):
+        zones.insert(2, {
+            "id": "administration",
+            "nom": "Administration",
+            "icone": "🛡️",
+            "description": "Comptes du site, sauvegardes, sécurité, logs et outils réservés au staff.",
+            "url": "/admin",
+            "disponible": True,
+        })
+    cartes = "".join(_carte_zone_html(z) for z in zones)
     nav_html = ""
     if connecte:
         badge_icone = "👑 " if role == "proprietaire" else ""
@@ -923,6 +934,65 @@ def configurer_site(app, bot, deps):
         if niveau_role(compte.get("role")) >= niveau_role("instructeur"):
             return redirect(url_for("admin_serveurs"))
         return redirect(url_for("mon_profil"))
+
+    @app.route("/osiris")
+    @login_required
+    def osiris_entree():
+        """Entrée dans la zone Osiris (système disciplinaire) : sa propre
+        section, séparée de Valerius. Un instructeur/proprietaire arrive sur
+        la liste des serveurs côté Osiris (uniquement les blâmes) ; un
+        compte de base voit son propre casier."""
+        compte = compte_connecte()
+        if niveau_role(compte.get("role")) >= niveau_role("instructeur"):
+            return redirect(url_for("admin_serveurs_osiris"))
+        return redirect(url_for("mon_casier"))
+
+    @app.route("/admin")
+    @role_required("instructeur")
+    def admin_hub():
+        """Zone "Administration" : regroupe absolument TOUS les outils de
+        gestion du site qui ne sont pas propres à Valerius ou Osiris
+        (comptes, sauvegardes, sécurité, logs, message, recherche joueur).
+        Rien de ceci n'apparaît plus ailleurs dans la navigation."""
+        compte = compte_connecte()
+        super_admin = niveau_role(compte.get("role")) >= niveau_role("proprietaire")
+        corps = render_template_string("""
+        <h1>🛡️ Administration</h1>
+        <p class="muted">Tous les outils de gestion du site, indépendants des zones Valerius et Osiris.</p>
+
+        <div class="card row" style="justify-content:space-between;">
+          <div><strong>👤 Comptes</strong><div class="muted">Créer, modifier ou supprimer les comptes du site.</div></div>
+          <a class="btnlink" href="/admin/comptes">Ouvrir</a>
+        </div>
+
+        {% if super_admin %}
+        <div class="card row" style="justify-content:space-between;">
+          <div><strong>📊 Tableau de bord</strong><div class="muted">Vue d'ensemble globale du bot et du site.</div></div>
+          <a class="btnlink" href="/admin/dashboard">Ouvrir</a>
+        </div>
+        <div class="card row" style="justify-content:space-between;">
+          <div><strong>📜 Logs</strong><div class="muted">Historique des actions globales du bot.</div></div>
+          <a class="btnlink" href="/admin/logs">Ouvrir</a>
+        </div>
+        <div class="card row" style="justify-content:space-between;">
+          <div><strong>🔒 Sécurité</strong><div class="muted">Verrouillage des serveurs, code d'activation, maintenance.</div></div>
+          <a class="btnlink" href="/admin/securite">Ouvrir</a>
+        </div>
+        <div class="card row" style="justify-content:space-between;">
+          <div><strong>✉️ Message</strong><div class="muted">Envoyer un message dans n'importe quel salon Discord.</div></div>
+          <a class="btnlink" href="/admin/message">Ouvrir</a>
+        </div>
+        <div class="card row" style="justify-content:space-between;">
+          <div><strong>🔎 Rechercher un joueur</strong><div class="muted">Retrouver un joueur sur l'ensemble des serveurs.</div></div>
+          <a class="btnlink" href="/admin/recherche-joueur">Ouvrir</a>
+        </div>
+        <div class="card row" style="justify-content:space-between;">
+          <div><strong>💾 Sauvegardes</strong><div class="muted">Exporter/restaurer toutes les données du bot (tous serveurs).</div></div>
+          <a class="btnlink" href="/admin/backup">Ouvrir</a>
+        </div>
+        {% endif %}
+        """, super_admin=super_admin)
+        return page_html("Administration", corps, connecte(), compte.get("role"))
 
     @app.route("/inscription", methods=["GET", "POST"])
     def inscription():
@@ -1159,7 +1229,7 @@ def configurer_site(app, bot, deps):
         else:
             guilds = [g for g in bot.guilds if str(g.id) == str(compte.get("guild_id"))]
         corps = render_template_string("""
-        <h1>Serveurs</h1>
+        <h1>⚖️ Valerius — Serveurs</h1>
         <p class="muted">Sélectionne un serveur pour gérer ses missions, ses profils ou ses missions en cours.</p>
         {% if not guilds %}<div class="card">Aucun serveur accessible pour ton compte. {% if not super_admin %}Ton compte n'est assigné à aucun serveur, ou celui-ci n'est plus accessible au bot.{% endif %}</div>{% endif %}
         {% for g in guilds %}
@@ -1177,7 +1247,35 @@ def configurer_site(app, bot, deps):
         {% endfor %}
         """, guilds=guilds, super_admin=(compte.get("role") == "proprietaire"),
              peut_editer_catalogue=(niveau_role(compte.get("role")) >= niveau_role("instructeur")))
-        return page_html("Serveurs", corps, connecte(), compte.get("role"))
+        return page_html("Valerius — Serveurs", corps, connecte(), compte.get("role"))
+
+    # ---------- Serveurs — zone Osiris (instructeur et plus) ----------
+    # Section totalement séparée de Valerius : uniquement le système
+    # disciplinaire (blâmes/avertissements/procès), aucun lien vers les
+    # missions, profils ou statistiques de Valerius.
+
+    @app.route("/admin/serveurs-osiris")
+    @role_required("instructeur")
+    def admin_serveurs_osiris():
+        compte = compte_connecte()
+        if compte.get("role") == "proprietaire":
+            guilds = list(bot.guilds)
+        else:
+            guilds = [g for g in bot.guilds if str(g.id) == str(compte.get("guild_id"))]
+        corps = render_template_string("""
+        <h1>🏺 Osiris — Serveurs</h1>
+        <p class="muted">Sélectionne un serveur pour gérer ses blâmes, avertissements et procès.</p>
+        {% if not guilds %}<div class="card">Aucun serveur accessible pour ton compte.</div>{% endif %}
+        {% for g in guilds %}
+        <div class="card row" style="justify-content:space-between;">
+          <div><strong>{{ g.name }}</strong><div class="muted">ID : {{ g.id }} — {{ g.member_count }} membres</div></div>
+          <div class="row">
+            <a class="btnlink" href="/admin/blames/{{ g.id }}">⚖️ Blâmes</a>
+          </div>
+        </div>
+        {% endfor %}
+        """, guilds=guilds, super_admin=(compte.get("role") == "proprietaire"))
+        return page_html("Osiris — Serveurs", corps, connecte(), compte.get("role"))
 
     # ---------- Statistiques des missions (instructeur et plus, scope serveur) ----------
 
@@ -1802,6 +1900,158 @@ def configurer_site(app, bot, deps):
         </table>
         """, profil=profil, joueur_id=joueur_id, guild_id=guild_id, peut_modifier=peut_modifier, message=message, erreur=erreur, pseudo_joueur=pseudo_joueur)
         return page_html("Historique", corps, connecte(), compte.get("role"))
+
+    # ---------- Admin : blâmes (Osiris) — instructeur et plus, scope serveur ----------
+
+    def _executer_async_blame(coro):
+        """Exécute une coroutine du bot (envoi d'avertissement/procès Discord)
+        depuis une route Flask synchrone, sur la boucle asyncio du bot."""
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, bot.loop)
+            future.result(timeout=10)
+        except Exception as e:
+            print(f"[BLÂMES SITE] Erreur exécution async : {e}")
+
+    @app.route("/admin/blames/<int:guild_id>", methods=["GET", "POST"])
+    @role_required("instructeur")
+    def admin_blames(guild_id):
+        compte = compte_connecte()
+        if not guild_autorise(compte, guild_id):
+            abort(403)
+        g = discord.utils.get(bot.guilds, id=guild_id)
+        message = None
+        erreur = None
+
+        if request.method == "POST":
+            joueur_id = request.form.get("joueur_id", "").strip()
+            raison = request.form.get("raison", "").strip()
+            if not joueur_id.isdigit() or not raison:
+                erreur = "Indique un ID Discord de joueur valide et un motif."
+            else:
+                deps["ajouter_blame"](guild_id, joueur_id, raison, compte.get("discord_id") or "site")
+                deps["sauvegarder_log_disque"](f"⚖️ Blâme ajouté au joueur {joueur_id} depuis le site par {connecte()}.")
+                if g:
+                    _executer_async_blame(deps["traiter_seuils_blame"](g, joueur_id))
+                message = "Blâme ajouté."
+
+        blames = deps["obtenir_blames_actifs"](guild_id)
+        par_joueur = {}
+        for b in blames:
+            par_joueur.setdefault(b["joueur_id"], []).append(b)
+
+        noms = {}
+        if g:
+            for jid in par_joueur.keys():
+                m = g.get_member(int(jid)) if jid.isdigit() else None
+                if m:
+                    noms[jid] = m.display_name
+
+        corps = render_template_string("""
+        <h1>⚖️ Blâmes — Osiris</h1>
+        <p class="muted">Serveur {{ g.name if g else guild_id }} — un blâme s'efface automatiquement 2 semaines après son ajout. Avertissement automatique à 2 blâmes, procès au-delà de {{ seuil_proces }}.</p>
+        {% if message %}<div class="flash ok">{{ message }}</div>{% endif %}
+        {% if erreur %}<div class="flash erreur">{{ erreur }}</div>{% endif %}
+
+        <div class="card">
+          <h2 style="margin-top:0">Infliger un blâme</h2>
+          <form method="post" class="row">
+            <input name="joueur_id" placeholder="ID Discord du joueur" required>
+            <input name="raison" placeholder="Motif du blâme" style="flex:1;min-width:220px" required>
+            <button type="submit">Ajouter</button>
+          </form>
+        </div>
+
+        {% if not par_joueur %}<div class="card">Aucun blâme actif sur ce serveur.</div>{% endif %}
+        {% for jid, liste in par_joueur.items() %}
+        <div class="card row" style="justify-content:space-between;">
+          <div>
+            <strong>{{ noms.get(jid, jid) }}</strong>
+            <div class="muted">{{ liste|length }} blâme(s) actif(s){% if liste|length > seuil_proces %} — ⚠️ seuil de procès dépassé{% endif %}</div>
+          </div>
+          <a class="btnlink" href="/admin/blames/{{ guild_id }}/{{ jid }}">Détail</a>
+        </div>
+        {% endfor %}
+        """, guild_id=guild_id, g=g, par_joueur=par_joueur, noms=noms, message=message, erreur=erreur,
+             seuil_proces=deps["seuil_proces_blame"])
+        return page_html("Blâmes", corps, connecte(), compte.get("role"))
+
+    @app.route("/admin/blames/<int:guild_id>/<joueur_id>", methods=["GET", "POST"])
+    @role_required("instructeur")
+    def admin_blame_detail(guild_id, joueur_id):
+        compte = compte_connecte()
+        if not guild_autorise(compte, guild_id):
+            abort(403)
+        g = discord.utils.get(bot.guilds, id=guild_id)
+        message = None
+        erreur = None
+
+        if request.method == "POST":
+            action = request.form.get("action")
+            if action == "ajouter":
+                raison = request.form.get("raison", "").strip()
+                if not raison:
+                    erreur = "Décris le motif du blâme."
+                else:
+                    deps["ajouter_blame"](guild_id, joueur_id, raison, compte.get("discord_id") or "site")
+                    deps["sauvegarder_log_disque"](f"⚖️ Blâme ajouté au joueur {joueur_id} depuis le site par {connecte()}.")
+                    if g:
+                        _executer_async_blame(deps["traiter_seuils_blame"](g, joueur_id))
+                    message = "Blâme ajouté."
+            elif action == "retirer":
+                index = int(request.form.get("index", -1))
+                retire = deps["retirer_blame_par_index"](guild_id, joueur_id, index)
+                if retire:
+                    deps["sauvegarder_log_disque"](f"🗑️ Blâme retiré au joueur {joueur_id} depuis le site par {connecte()}.")
+                    message = "Blâme retiré."
+                else:
+                    erreur = "Blâme introuvable."
+
+        actifs = deps["obtenir_blames_actifs"](guild_id, joueur_id)
+        pseudo_joueur = None
+        if g and str(joueur_id).isdigit():
+            m = g.get_member(int(joueur_id))
+            if m:
+                pseudo_joueur = m.display_name
+
+        corps = render_template_string("""
+        {% if pseudo_joueur %}
+        <h1 style="margin-bottom:2px;">{{ pseudo_joueur }}</h1>
+        <p class="muted" style="font-size:11px;margin-top:0;">ID : {{ joueur_id }}</p>
+        {% else %}
+        <h1>Blâmes — Joueur {{ joueur_id }}</h1>
+        {% endif %}
+        <p class="muted">Serveur {{ guild_id }} — {{ actifs|length }} blâme(s) actif(s){% if actifs|length > seuil_proces %} — ⚠️ seuil de procès dépassé{% endif %}</p>
+        {% if message %}<div class="flash ok">{{ message }}</div>{% endif %}
+        {% if erreur %}<div class="flash erreur">{{ erreur }}</div>{% endif %}
+
+        <div class="card">
+          <h2 style="margin-top:0">Ajouter un blâme</h2>
+          <form method="post" class="row">
+            <input type="hidden" name="action" value="ajouter">
+            <input name="raison" placeholder="Motif du blâme" style="flex:1;min-width:220px" required>
+            <button type="submit">Ajouter</button>
+          </form>
+        </div>
+
+        <table>
+          <tr><th>Date</th><th>Motif</th><th></th></tr>
+          {% for b in actifs %}
+          <tr>
+            <td>{{ b.date }}</td>
+            <td>{{ b.raison }}</td>
+            <td>
+              <form method="post" class="inline" onsubmit="return confirm('Retirer ce blâme ?')">
+                <input type="hidden" name="action" value="retirer">
+                <input type="hidden" name="index" value="{{ loop.index0 }}">
+                <button class="danger" type="submit">Retirer</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </table>
+        """, actifs=actifs, joueur_id=joueur_id, guild_id=guild_id, message=message, erreur=erreur,
+             pseudo_joueur=pseudo_joueur, seuil_proces=deps["seuil_proces_blame"])
+        return page_html("Blâme — Détail", corps, connecte(), compte.get("role"))
 
     # ---------- Admin : comptes du site (instructeur et plus) ----------
 
@@ -2579,6 +2829,42 @@ def configurer_site(app, bot, deps):
         </div>
         """, profil=profil, historique_connexions=historique_connexions)
         return page_html("Mon profil", corps, connecte(), compte.get("role"))
+
+    @app.route("/mon-casier")
+    @login_required
+    def mon_casier():
+        """Casier disciplinaire personnel (zone Osiris) : un compte de base
+        ('malgache') y voit uniquement ses propres blâmes actifs — en
+        lecture seule, aucune action possible depuis cette page."""
+        compte = compte_connecte()
+        if niveau_role(compte.get("role")) >= niveau_role("instructeur"):
+            return redirect(url_for("admin_serveurs"))
+        discord_id = compte.get("discord_id")
+        guild_id = compte.get("guild_id")
+        actifs = []
+        if discord_id and guild_id:
+            actifs = deps["obtenir_blames_actifs"](int(guild_id), discord_id)
+        corps = render_template_string("""
+        <h1>⚖️ Mon casier — Osiris</h1>
+        {% if not guild_id %}
+        <div class="card">Ton compte n'est relié à aucun serveur pour l'instant. Demande à un administrateur de vérifier ton profil.</div>
+        {% elif not actifs %}
+        <div class="card">✅ Aucun blâme actif sur ton compte. Continue comme ça !</div>
+        {% else %}
+        <div class="card">
+          <strong>{{ actifs|length }}</strong> blâme(s) actif(s)
+          {% if actifs|length > seuil_proces %} — ⚠️ le seuil de procès ({{ seuil_proces }}) est dépassé{% endif %}
+        </div>
+        <table>
+          <tr><th>Date</th><th>Motif</th></tr>
+          {% for b in actifs %}
+          <tr><td>{{ b.date }}</td><td>{{ b.raison }}</td></tr>
+          {% endfor %}
+        </table>
+        <p class="muted">Chaque blâme s'efface automatiquement 2 semaines après son ajout. Un avertissement officiel est envoyé automatiquement à partir de 2 blâmes actifs.</p>
+        {% endif %}
+        """, actifs=actifs, guild_id=guild_id, seuil_proces=deps["seuil_proces_blame"])
+        return page_html("Mon casier", corps, connecte(), compte.get("role"))
 
     @app.route("/mon-catalogue")
     @login_required
